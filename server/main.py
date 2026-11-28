@@ -626,9 +626,9 @@ def validate_debug_response(data) -> bool:
     conf = data.get("confidence")
     if isinstance(conf, bool) or not isinstance(conf, (int, float)):
         return False
-    if math.isnan(conf) or math.isinf(conf):
-        return False
     if not (0 <= conf <= 100):
+        return False
+    if isinstance(conf, float) and (math.isnan(conf) or math.isinf(conf)):
         return False
 
     rc = data.get("rootCause")
@@ -918,19 +918,24 @@ def validate_resume_analysis(data) -> bool:
     """
     Validates that parsed LLM output conforms to the expected resume analysis shape:
     - Must be a dictionary.
+    - All numeric values (including any harmless extra fields) must be finite (not NaN/Inf).
     - 'score' must be a finite numeric (int or float, not boolean, not NaN/inf) between 0 and 100.
     - 'strengths', 'improvements', and 'keywords' must be lists where every element is a string.
+    - The entire payload must be safely serializable to JSON.
     - Harmless extra fields are permitted.
     """
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or not data:
+        return False
+
+    if not check_finite_numbers(data):
         return False
 
     score = data.get("score")
     if isinstance(score, bool) or not isinstance(score, (int, float)):
         return False
-    if math.isnan(score) or math.isinf(score):
-        return False
     if not (0 <= score <= 100):
+        return False
+    if isinstance(score, float) and (math.isnan(score) or math.isinf(score)):
         return False
 
     for field in ("strengths", "improvements", "keywords"):
@@ -939,6 +944,11 @@ def validate_resume_analysis(data) -> bool:
             return False
         if not all(isinstance(item, str) for item in val):
             return False
+
+    try:
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except Exception:
+        return False
 
     return True
 
@@ -1018,35 +1028,57 @@ Rules: Return ONLY JSON. No markdown. Score 0-100."""
                 detail="Resume analysis service temporarily unavailable."
             )
 
+        choices = getattr(response, "choices", None)
+        if not choices or not isinstance(choices, list) or len(choices) == 0:
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to generate a valid resume analysis. Please try again."
+            )
+        first_choice = choices[0]
+        message = getattr(first_choice, "message", None)
+        if not message:
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to generate a valid resume analysis. Please try again."
+            )
+        raw_content = getattr(message, "content", None)
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to generate a valid resume analysis. Please try again."
+            )
+        content = raw_content.strip()
+
+        # Safely normalize enclosing Markdown fences without stripping backticks from JSON values
+        if content.startswith("```"):
+            fence_match = re.match(r"^```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\s*```$", content, re.DOTALL)
+            if fence_match:
+                content = fence_match.group(1).strip()
+
         try:
-            choices = getattr(response, "choices", None)
-            if not choices:
-                raise ValueError("Groq response contains no choices")
-            message = getattr(choices[0], "message", None)
-            raw_content = getattr(message, "content", None)
-            if not isinstance(raw_content, str) or not raw_content.strip():
-                raise ValueError("Groq response content is empty or invalid")
-            content = raw_content.strip()
+            content_data = json.loads(content)
+        except json.JSONDecodeError:
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to generate a valid resume analysis. Please try again."
+            )
 
-            # Safely normalize enclosing Markdown fences without stripping backticks from JSON values
-            if content.startswith("```"):
-                fence_match = re.match(r"^```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\s*```$", content, re.DOTALL)
-                if fence_match:
-                    content = fence_match.group(1).strip()
+        if not validate_resume_analysis(content_data):
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to generate a valid resume analysis. Please try again."
+            )
 
-            data = json.loads(content)
-            if not validate_resume_analysis(data):
-                raise ValueError("Response payload does not match required resume analysis shape")
-
-            outcome_success = True
-            return data
-        except Exception:
-            return {
-                "score": 0,
-                "strengths": [],
-                "improvements": ["Processing failed cleanly. Retrying required."],
-                "keywords": []
-            }
+        outcome_success = True
+        return content_data
+    except HTTPException:
+        raise
+    except Exception as e:
+        print("Resume Review Internal Error:", type(e).__name__)
+        raise HTTPException(
+            status_code=500,
+            detail="Resume analysis service temporarily unavailable."
+        )
     finally:
         duration_ms = int((time.perf_counter() - start_time) * 1000)
         try:
@@ -1099,6 +1131,11 @@ def validate_repository_copilot_response(data: dict) -> bool:
 
     steps = change_plan.get("steps")
     if not isinstance(steps, list) or not all(isinstance(s, str) for s in steps):
+        return False
+
+    try:
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except Exception:
         return False
 
     return True
@@ -1423,6 +1460,21 @@ CRITICAL RULES:
                 if clean_s:
                     cleaned_steps.append(clean_s)
         cp["steps"] = cleaned_steps
+
+        # Append deterministic limitation disclosures before final validation
+        disclosures = []
+        if getattr(ctx, "tree_truncated", False):
+            disclosures.append("Note: The repository directory inventory was truncated; some files may not be represented in this analysis.")
+        if not getattr(ctx, "selected_files", None):
+            if getattr(ctx, "readme_content", None):
+                disclosures.append("Note: Analysis is based on repository README documentation and directory structure only; no source code files were inspected.")
+            elif getattr(ctx, "directory_tree", None):
+                disclosures.append("Note: Analysis is based on repository directory structure and metadata only; no README or source code files were inspected.")
+            else:
+                disclosures.append("Note: Analysis is based on repository metadata only; directory inventory and source code files were unavailable.")
+
+        if disclosures:
+            content_data["overview"] = f"{content_data['overview']} {' '.join(disclosures)}"
 
         # Final response validation
         if not validate_repository_copilot_response(content_data):

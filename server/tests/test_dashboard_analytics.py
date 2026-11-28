@@ -2915,7 +2915,7 @@ class TestResumeReviewPdfAndLlmReliability:
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_malformed_json_returns_safe_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """Non-JSON plain text from Groq returns HTTP 200 fallback and logs success=False."""
+        """Non-JSON plain text from Groq returns HTTP 502 and logs success=False."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -2929,20 +2929,18 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res.status_code == 200
-        data = res.json()
-        assert data["score"] == 0
-        assert data["improvements"] == ["Processing failed cleanly. Retrying required."]
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is False
 
-    # 16. Non-dict JSON (array or primitive) returns safe fallback schema with success=False
+    # 16. Non-dict JSON (array or primitive) returns HTTP 502 with success=False
     @patch("main.log_session")
     @patch("main.client.chat.completions.create")
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_non_dict_json_returns_safe_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """JSON array returned by model is rejected as non-object and returns fallback schema."""
+        """JSON array returned by model is rejected as non-object and returns HTTP 502."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -2956,10 +2954,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res.status_code == 200
-        data = res.json()
-        assert data["score"] == 0
-        assert data["improvements"] == ["Processing failed cleanly. Retrying required."]
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is False
 
@@ -3037,13 +3033,13 @@ class TestResumeReviewPdfAndLlmReliability:
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is False
 
-    # 20. Empty JSON object triggers safe fallback with success=False
+    # 20. Empty JSON object triggers HTTP 502 with success=False
     @patch("main.log_session")
     @patch("main.client.chat.completions.create")
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_empty_object_returns_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """Empty JSON object from model is rejected and triggers fallback schema."""
+        """Empty JSON object from model is rejected and returns HTTP 502."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -3057,20 +3053,18 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res.status_code == 200
-        data = res.json()
-        assert data["score"] == 0
-        assert data["improvements"] == ["Processing failed cleanly. Retrying required."]
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is False
 
-    # 21. Missing required fields trigger safe fallback
+    # 21. Missing required fields trigger HTTP 502
     @patch("main.log_session")
     @patch("main.client.chat.completions.create")
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_missing_required_fields_returns_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """JSON missing improvements and keywords triggers fallback schema."""
+        """JSON missing improvements and keywords triggers HTTP 502."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -3084,19 +3078,18 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res.status_code == 200
-        data = res.json()
-        assert data["score"] == 0
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is False
 
-    # 22. Invalid field types (non-array strengths/keywords) trigger safe fallback
+    # 22. Invalid field types (non-array strengths/keywords) trigger HTTP 502
     @patch("main.log_session")
     @patch("main.client.chat.completions.create")
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_invalid_field_types_returns_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """Non-array strengths or keywords triggers fallback schema."""
+        """Non-array strengths or keywords triggers HTTP 502."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -3110,18 +3103,18 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res.status_code == 200
-        assert res.json()["score"] == 0
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is False
 
-    # 23. Null field values trigger safe fallback
+    # 23. Null field values trigger HTTP 502
     @patch("main.log_session")
     @patch("main.client.chat.completions.create")
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_null_field_values_returns_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """Null score or strengths triggers fallback schema."""
+        """Null score or strengths triggers HTTP 502."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -3135,18 +3128,18 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res.status_code == 200
-        assert res.json()["score"] == 0
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is False
 
-    # 24. Invalid score range and boolean score trigger safe fallback
+    # 24. Invalid score range and boolean score trigger HTTP 502
     @patch("main.log_session")
     @patch("main.client.chat.completions.create")
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_invalid_score_values_returns_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """Boolean score or out-of-range score triggers fallback schema."""
+        """Boolean score or out-of-range score triggers HTTP 502."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -3161,8 +3154,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res_bool.status_code == 200
-        assert res_bool.json()["score"] == 0
+        assert res_bool.status_code == 502
+        assert res_bool.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
 
         # Test score > 100
         mock_choice.message.content = '{"score": 105, "strengths": [], "improvements": [], "keywords": []}'
@@ -3171,8 +3164,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res_high.status_code == 200
-        assert res_high.json()["score"] == 0
+        assert res_high.status_code == 502
+        assert res_high.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
 
         # Test score < 0
         mock_choice.message.content = '{"score": -5, "strengths": [], "improvements": [], "keywords": []}'
@@ -3181,8 +3174,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res_neg.status_code == 200
-        assert res_neg.json()["score"] == 0
+        assert res_neg.status_code == 502
+        assert res_neg.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
 
     # 25. Valid empty arrays and harmless additional fields succeed
     @patch("main.log_session")
@@ -3211,13 +3204,13 @@ class TestResumeReviewPdfAndLlmReliability:
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is True
 
-    # 26. Groq empty choices triggers safe fallback
+    # 26. Groq empty choices triggers HTTP 502
     @patch("main.log_session")
     @patch("main.client.chat.completions.create")
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_groq_empty_choices_returns_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """Groq returning empty choices list triggers fallback schema with success=False."""
+        """Groq returning empty choices list triggers HTTP 502 with success=False."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -3229,18 +3222,18 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res.status_code == 200
-        assert res.json()["score"] == 0
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is False
 
-    # 27. Groq None or whitespace-only content triggers safe fallback
+    # 27. Groq None or whitespace-only content triggers HTTP 502
     @patch("main.log_session")
     @patch("main.client.chat.completions.create")
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_groq_none_or_empty_content_returns_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """Groq message.content as None or whitespace triggers fallback schema with success=False."""
+        """Groq message.content as None or whitespace triggers HTTP 502 with success=False."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -3254,8 +3247,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res_none.status_code == 200
-        assert res_none.json()["score"] == 0
+        assert res_none.status_code == 502
+        assert res_none.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
 
         mock_choice.message.content = "   \n\t  "
         res_ws = make_post_request(
@@ -3263,16 +3256,16 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res_ws.status_code == 200
-        assert res_ws.json()["score"] == 0
+        assert res_ws.status_code == 502
+        assert res_ws.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
 
-    # 28. Groq unexpected content type triggers safe fallback
+    # 28. Groq unexpected content type triggers HTTP 502
     @patch("main.log_session")
     @patch("main.client.chat.completions.create")
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_groq_unexpected_content_type_returns_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """Groq message.content as non-string type triggers fallback schema."""
+        """Groq message.content as non-string type triggers HTTP 502."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -3286,8 +3279,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res.status_code == 200
-        assert res.json()["score"] == 0
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is False
 
@@ -3317,13 +3310,13 @@ class TestResumeReviewPdfAndLlmReliability:
         _, kwargs = mock_log.call_args
         assert kwargs["success"] is False
 
-    # 30. Non-string elements in arrays trigger fallback schema with success=False
+    # 30. Non-string elements in arrays trigger HTTP 502 with success=False
     @patch("main.log_session")
     @patch("main.client.chat.completions.create")
     @patch("main.PdfReader")
     @patch("main.verify_firebase_token", return_value="user_pdf_val")
     def test_review_resume_non_string_array_elements_returns_fallback(self, mock_verify, mock_pdf, mock_llm, mock_log):
-        """Arrays containing dicts, nested lists, nulls, numbers, or booleans trigger safe fallback."""
+        """Arrays containing dicts, nested lists, nulls, numbers, or booleans trigger HTTP 502."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "Resume text"
         mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
@@ -3338,8 +3331,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res_dict.status_code == 200
-        assert res_dict.json()["score"] == 0
+        assert res_dict.status_code == 502
+        assert res_dict.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         assert mock_log.call_args[1]["success"] is False
 
         # Test nested list in improvements
@@ -3349,8 +3342,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res_list.status_code == 200
-        assert res_list.json()["score"] == 0
+        assert res_list.status_code == 502
+        assert res_list.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         assert mock_log.call_args[1]["success"] is False
 
         # Test null in keywords
@@ -3360,8 +3353,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res_null.status_code == 200
-        assert res_null.json()["score"] == 0
+        assert res_null.status_code == 502
+        assert res_null.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         assert mock_log.call_args[1]["success"] is False
 
         # Test number in keywords
@@ -3371,8 +3364,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res_num.status_code == 200
-        assert res_num.json()["score"] == 0
+        assert res_num.status_code == 502
+        assert res_num.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         assert mock_log.call_args[1]["success"] is False
 
         # Test boolean in strengths
@@ -3382,8 +3375,8 @@ class TestResumeReviewPdfAndLlmReliability:
             files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
             data={"id_token": "valid_token"}
         )
-        assert res_bool.status_code == 200
-        assert res_bool.json()["score"] == 0
+        assert res_bool.status_code == 502
+        assert res_bool.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
         assert mock_log.call_args[1]["success"] is False
 
     # 31. Direct validator unit tests for schema, score, and array item types
@@ -3459,6 +3452,15 @@ class TestResumeReviewPdfAndLlmReliability:
             "extra_field": "harmless",
             "metadata": {"version": 1}
         }) is True
+
+        # Extreme integer overflow protection
+        assert validate_resume_analysis({**valid_payload, "score": 10**400}) is False
+        assert validate_resume_analysis({**valid_payload, "score": -(10**400)}) is False
+
+        # Strict serialization checks: surrogates and non-finite numbers
+        assert validate_resume_analysis({**valid_payload, "surrogate": "\ud800"}) is False
+        assert validate_resume_analysis({**valid_payload, "extra_nan": float("nan")}) is False
+        assert validate_resume_analysis({**valid_payload, "extra_inf": float("inf")}) is False
 
 
 class TestRepositoryCopilotFix7CReliability:
@@ -4481,4 +4483,509 @@ class TestFix7DDebugAssistantAndCodeExplainHardening:
         res_exp = make_post_request("/api/code-explain", json_data={"id_token": "token", "code": "x = 10"})
         assert res_exp.status_code == 200
         assert res_exp.json()["summary"] == "Valid summary"
+
+
+class TestFix7ECrossToolHardening:
+    """Mocked regression test suite for Fix 7E cross-tool error consistency, serialization, and reliability."""
+
+    # ── 1. Numeric Overflow & Extreme Integer Handling ────────────────────────
+    def test_direct_numeric_validators_reject_extreme_integers_without_overflow(self):
+        """Direct validator tests for confidence and score reject 10**400 and -(10**400) without OverflowError."""
+        from main import validate_debug_response, validate_resume_analysis
+        base_dbg = {
+            "confidence": 95,
+            "rootCause": "Valid cause",
+            "technicalExplanation": ["Point 1"],
+            "fixedCode": "",
+            "prevention": []
+        }
+        assert validate_debug_response({**base_dbg, "confidence": 10**400}) is False
+        assert validate_debug_response({**base_dbg, "confidence": -(10**400)}) is False
+
+        base_res = {
+            "score": 85,
+            "strengths": ["Leadership"],
+            "improvements": ["Add metrics"],
+            "keywords": ["Python"]
+        }
+        assert validate_resume_analysis({**base_res, "score": 10**400}) is False
+        assert validate_resume_analysis({**base_res, "score": -(10**400)}) is False
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.verify_firebase_token", return_value="user_num_val")
+    def test_debug_assistant_extreme_confidence_returns_502(self, mock_verify, mock_llm, mock_log):
+        """Debug assistant model returning confidence of 10**400 or -(10**400) yields HTTP 502 with failed session log."""
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "confidence": 10**400,
+            "rootCause": "Valid cause",
+            "technicalExplanation": [],
+            "fixedCode": "",
+            "prevention": []
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/debug-assistant",
+            json_data={"id_token": "token", "error": "IndexError"}
+        )
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid debug analysis. Please try again."
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is False
+
+        # Test negative extreme integer
+        mock_log.reset_mock()
+        mock_choice.message.content = json.dumps({
+            "confidence": -(10**400),
+            "rootCause": "Valid cause",
+            "technicalExplanation": [],
+            "fixedCode": "",
+            "prevention": []
+        })
+        res_neg = make_post_request(
+            "/api/debug-assistant",
+            json_data={"id_token": "token", "error": "IndexError"}
+        )
+        assert res_neg.status_code == 502
+        assert res_neg.json().get("detail") == "Unable to generate a valid debug analysis. Please try again."
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is False
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.PdfReader")
+    @patch("main.verify_firebase_token", return_value="user_num_val")
+    def test_review_resume_extreme_score_returns_502(self, mock_verify, mock_pdf, mock_llm, mock_log):
+        """Resume review model returning score of 10**400 or -(10**400) yields HTTP 502 with failed session log."""
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = "Resume text"
+        mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "score": 10**400,
+            "strengths": [],
+            "improvements": [],
+            "keywords": []
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/review-resume",
+            files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
+            data={"id_token": "valid_token"}
+        )
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is False
+
+        # Test negative extreme integer
+        mock_log.reset_mock()
+        mock_choice.message.content = json.dumps({
+            "score": -(10**400),
+            "strengths": [],
+            "improvements": [],
+            "keywords": []
+        })
+        res_neg = make_post_request(
+            "/api/review-resume",
+            files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
+            data={"id_token": "valid_token"}
+        )
+        assert res_neg.status_code == 502
+        assert res_neg.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is False
+
+    # ── 2. Resume Review Completion Extraction Hardening ─────────────────────
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.PdfReader")
+    @patch("main.verify_firebase_token", return_value="user_ext_val")
+    def test_review_resume_missing_choices_attr_returns_502(self, mock_verify, mock_pdf, mock_llm, mock_log):
+        """Response object missing choices attribute entirely returns HTTP 502."""
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = "Resume text"
+        mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
+
+        mock_llm.return_value = MagicMock(spec=[])  # no choices attribute
+
+        res = make_post_request(
+            "/api/review-resume",
+            files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
+            data={"id_token": "valid_token"}
+        )
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is False
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.PdfReader")
+    @patch("main.verify_firebase_token", return_value="user_ext_val")
+    def test_review_resume_missing_message_returns_502(self, mock_verify, mock_pdf, mock_llm, mock_log):
+        """Choice object with message=None returns HTTP 502."""
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = "Resume text"
+        mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
+
+        mock_choice = MagicMock()
+        mock_choice.message = None
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/review-resume",
+            files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
+            data={"id_token": "valid_token"}
+        )
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
+
+    # ── 3. Strict Serialization (Resume Review & Repository Copilot) ─────────
+    def test_direct_validators_strict_serialization_surrogates_and_nan(self):
+        """validate_resume_analysis and validate_repository_copilot_response reject surrogates and NaN in extra fields."""
+        from main import validate_resume_analysis, validate_repository_copilot_response
+        valid_res = {
+            "score": 85,
+            "strengths": ["Leadership"],
+            "improvements": ["Metrics"],
+            "keywords": ["Python"]
+        }
+        assert validate_resume_analysis({**valid_res, "surrogate": "\ud800"}) is False
+        assert validate_resume_analysis({**valid_res, "strengths": ["\ud800"]}) is False
+        assert validate_resume_analysis({**valid_res, "extra_nan": float("nan")}) is False
+        assert validate_resume_analysis({**valid_res, "valid_unicode": "日本語 🚀"}) is True
+
+        valid_copilot = {
+            "overview": "Valid overview",
+            "tech_stack": ["Python"],
+            "important_files": ["main.py"],
+            "quick_start": ["python main.py"],
+            "developer_insights": {"architecture": "Modular"},
+            "change_plan": {"files_to_modify": ["main.py"], "steps": ["Refactor"]}
+        }
+        assert validate_repository_copilot_response({**valid_copilot, "surrogate": "\ud800"}) is False
+        assert validate_repository_copilot_response({**valid_copilot, "overview": "Overview \ud800"}) is False
+        assert validate_repository_copilot_response({**valid_copilot, "extra_inf": float("inf")}) is False
+        assert validate_repository_copilot_response({**valid_copilot, "valid_unicode": "日本語 🚀"}) is True
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.PdfReader")
+    @patch("main.verify_firebase_token", return_value="user_ser_val")
+    def test_review_resume_surrogate_endpoint_returns_502(self, mock_verify, mock_pdf, mock_llm, mock_log):
+        """Unpaired surrogate in resume analysis returns HTTP 502 without post-return ASGI crash."""
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = "Resume text"
+        mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = '{"score": 90, "strengths": ["Strong candidate \\ud800"], "improvements": [], "keywords": []}'
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/review-resume",
+            files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
+            data={"id_token": "valid_token"}
+        )
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is False
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.fetch_repository_context")
+    @patch("main.verify_firebase_token", return_value="user_ser_val")
+    def test_repository_copilot_surrogate_endpoint_returns_502(self, mock_verify, mock_ctx, mock_llm, mock_log):
+        """Unpaired surrogate in repository analysis returns HTTP 502 without post-return ASGI crash."""
+        mock_context = MagicMock(
+            is_empty=False,
+            tree_truncated=False,
+            selected_files={"main.py": "code"},
+            readme_content="readme",
+            directory_tree=["main.py"],
+            all_file_paths={"main.py"},
+            languages={"Python": 100},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200
+        )
+        mock_context.to_prompt_context.return_value = "<context>"
+        mock_ctx.return_value = mock_context
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = '{"overview": "Overview \\ud800", "tech_stack": ["Python"], "important_files": ["main.py"], "quick_start": ["cmd"], "developer_insights": {"a": "b"}, "change_plan": {"files_to_modify": [], "steps": []}}'
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/repository-copilot",
+            json_data={"id_token": "token", "repo_url": "https://github.com/owner/repo"}
+        )
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid repository analysis. Please try again."
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is False
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.PdfReader")
+    @patch("main.verify_firebase_token", return_value="user_ser_val")
+    def test_review_resume_nested_non_finite_endpoint_returns_502(self, mock_verify, mock_pdf, mock_llm, mock_log):
+        """Nested NaN or Infinity in extra fields returns HTTP 502 and records failed session log."""
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = "Resume text"
+        mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
+
+        # Python json.loads accepts unquoted NaN / Infinity by default, which check_finite_numbers catches
+        mock_choice = MagicMock()
+        mock_choice.message.content = '{"score": 90, "strengths": ["Leadership"], "improvements": [], "keywords": [], "extra": NaN}'
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/review-resume",
+            files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
+            data={"id_token": "valid_token"}
+        )
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid resume analysis. Please try again."
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is False
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.fetch_repository_context")
+    @patch("main.verify_firebase_token", return_value="user_ser_val")
+    def test_repository_copilot_nested_non_finite_endpoint_returns_502(self, mock_verify, mock_ctx, mock_llm, mock_log):
+        """Nested Infinity in extra fields returns HTTP 502 and records failed session log."""
+        mock_context = MagicMock(
+            is_empty=False,
+            tree_truncated=False,
+            selected_files={"main.py": "code"},
+            readme_content="readme",
+            directory_tree=["main.py"],
+            all_file_paths={"main.py"},
+            languages={"Python": 100},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200
+        )
+        mock_context.to_prompt_context.return_value = "<context>"
+        mock_ctx.return_value = mock_context
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = '{"overview": "Overview", "tech_stack": ["Python"], "important_files": ["main.py"], "quick_start": ["cmd"], "developer_insights": {"a": "b"}, "change_plan": {"files_to_modify": [], "steps": []}, "extra": Infinity}'
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/repository-copilot",
+            json_data={"id_token": "token", "repo_url": "https://github.com/owner/repo"}
+        )
+        assert res.status_code == 502
+        assert res.json().get("detail") == "Unable to generate a valid repository analysis. Please try again."
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is False
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.PdfReader")
+    @patch("main.verify_firebase_token", return_value="user_unicode_val")
+    def test_review_resume_valid_unicode_and_extra_fields_endpoint_returns_200(self, mock_verify, mock_pdf, mock_llm, mock_log):
+        """Valid Unicode characters and safely serializable extra fields return HTTP 200 with success=True."""
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = "Resume text"
+        mock_pdf.return_value = MagicMock(is_encrypted=False, pages=[mock_page])
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "score": 92,
+            "strengths": ["優れたリーダーシップ 🚀"],
+            "improvements": ["Metrics"],
+            "keywords": ["Python", "FastAPI"],
+            "extra_metadata": {"analyzed_at": "2026-11-28", "category": "Engineering"}
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/review-resume",
+            files={"file": ("r.pdf", b"%PDF dummy", "application/pdf")},
+            data={"id_token": "valid_token"}
+        )
+        assert res.status_code == 200
+        assert res.json()["score"] == 92
+        assert "優れたリーダーシップ 🚀" in res.json()["strengths"]
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is True
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.fetch_repository_context")
+    @patch("main.verify_firebase_token", return_value="user_unicode_val")
+    def test_repository_copilot_valid_unicode_and_extra_fields_endpoint_returns_200(self, mock_verify, mock_ctx, mock_llm, mock_log):
+        """Valid Unicode characters and safely serializable extra fields return HTTP 200 with success=True."""
+        mock_context = MagicMock(
+            is_empty=False,
+            tree_truncated=False,
+            selected_files={"main.py": "code"},
+            readme_content="readme",
+            directory_tree=["main.py"],
+            all_file_paths={"main.py"},
+            languages={"Python": 100},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200
+        )
+        mock_context.to_prompt_context.return_value = "<context>"
+        mock_ctx.return_value = mock_context
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "overview": "日本語のアーキテクチャ概要 🚀",
+            "tech_stack": ["Python"],
+            "important_files": ["main.py"],
+            "quick_start": ["python main.py"],
+            "developer_insights": {"architecture": "クリーンアーキテクチャ"},
+            "change_plan": {"files_to_modify": ["main.py"], "steps": ["ステップ1"]},
+            "extra_data": "Safely serializable string"
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/repository-copilot",
+            json_data={"id_token": "token", "repo_url": "https://github.com/owner/repo"}
+        )
+        assert res.status_code == 200
+        assert "日本語のアーキテクチャ概要 🚀" in res.json()["overview"]
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is True
+
+    # ── 4. Deterministic Limitation Disclosures ───────────────────────────────
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.fetch_repository_context")
+    @patch("main.verify_firebase_token", return_value="user_disc_val")
+    def test_repository_copilot_tree_truncated_disclosure(self, mock_verify, mock_ctx, mock_llm, mock_log):
+        """Truncated directory inventory appends deterministic disclosure note to overview."""
+        mock_context = MagicMock(
+            is_empty=False,
+            tree_truncated=True,
+            selected_files={"main.py": "code"},
+            readme_content="readme",
+            directory_tree=["main.py"],
+            all_file_paths={"main.py"},
+            languages={"Python": 100},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200
+        )
+        mock_context.to_prompt_context.return_value = "<context>"
+        mock_ctx.return_value = mock_context
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "overview": "Project architecture summary.",
+            "tech_stack": ["Python"],
+            "important_files": ["main.py"],
+            "quick_start": ["python main.py"],
+            "developer_insights": {"arch": "Modular"},
+            "change_plan": {"files_to_modify": ["main.py"], "steps": ["Step 1"]}
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/repository-copilot",
+            json_data={"id_token": "token", "repo_url": "https://github.com/owner/repo"}
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert "Project architecture summary." in data["overview"]
+        assert "The repository directory inventory was truncated" in data["overview"]
+        mock_log.assert_called_once()
+        assert mock_log.call_args[1]["success"] is True
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.fetch_repository_context")
+    @patch("main.verify_firebase_token", return_value="user_disc_val")
+    def test_repository_copilot_no_source_files_readme_only_disclosure(self, mock_verify, mock_ctx, mock_llm, mock_log):
+        """README available but no source files appends README-only disclosure note."""
+        mock_context = MagicMock(
+            is_empty=False,
+            tree_truncated=False,
+            selected_files={},
+            readme_content="# Project Documentation",
+            directory_tree=["README.md"],
+            all_file_paths={"README.md"},
+            languages={"Markdown": 100},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200
+        )
+        mock_context.to_prompt_context.return_value = "<context>"
+        mock_ctx.return_value = mock_context
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "overview": "Documentation-based project overview.",
+            "tech_stack": ["Markdown"],
+            "important_files": ["README.md"],
+            "quick_start": ["cat README.md"],
+            "developer_insights": {"docs": "Present"},
+            "change_plan": {"files_to_modify": [], "steps": ["Read docs"]}
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/repository-copilot",
+            json_data={"id_token": "token", "repo_url": "https://github.com/owner/repo"}
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert "Documentation-based project overview." in data["overview"]
+        assert "Analysis is based on repository README documentation and directory structure only" in data["overview"]
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.fetch_repository_context")
+    @patch("main.verify_firebase_token", return_value="user_disc_val")
+    def test_repository_copilot_metadata_only_disclosure(self, mock_verify, mock_ctx, mock_llm, mock_log):
+        """Neither source files nor README available appends directory structure and metadata disclosure note."""
+        mock_context = MagicMock(
+            is_empty=False,
+            tree_truncated=False,
+            selected_files={},
+            readme_content="",
+            directory_tree=["binary.bin"],
+            all_file_paths={"binary.bin"},
+            languages={"C++": 100},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200
+        )
+        mock_context.to_prompt_context.return_value = "<context>"
+        mock_ctx.return_value = mock_context
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "overview": "Binary-only project overview.",
+            "tech_stack": ["C++"],
+            "important_files": [],
+            "quick_start": ["git clone https://github.com/owner/repo.git"],
+            "developer_insights": {"arch": "Native"},
+            "change_plan": {"files_to_modify": [], "steps": []}
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/repository-copilot",
+            json_data={"id_token": "token", "repo_url": "https://github.com/owner/repo"}
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert "Binary-only project overview." in data["overview"]
+        assert "Analysis is based on repository directory structure and metadata only" in data["overview"]
 

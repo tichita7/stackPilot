@@ -73,8 +73,18 @@ const RepositoryCopilot = () => {
       if (!response.ok) {
         const errData = await response.json().catch(() => null);
         if (response.status === 401) {
-          const detail = typeof errData?.detail === "string" && errData.detail.trim() ? errData.detail.trim() : "";
-          throw new Error(detail || "Your session has expired or is invalid. Please sign in again.");
+          const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+          const ALLOWED_AUTH_MESSAGES = [
+            "Authentication token required. Please sign in.",
+            "Firebase token has expired. Please sign in again.",
+            "Invalid Firebase token.",
+            "Invalid Firebase token: missing UID.",
+            "Token verification unavailable.",
+          ];
+          if (ALLOWED_AUTH_MESSAGES.includes(detail)) {
+            throw new Error(detail);
+          }
+          throw new Error("Your session has expired or is invalid. Please sign in again.");
         }
         if (response.status === 503 && errData?.detail === "Authentication verification temporarily unavailable.") {
           throw new Error("Authentication verification temporarily unavailable.");
@@ -154,7 +164,49 @@ const RepositoryCopilot = () => {
       }
 
       if (typeof data.overview !== "string" || !data.overview.trim()) {
-        throw new Error("Failed to map repository.");
+        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+      }
+
+      if (
+        !Array.isArray(data.tech_stack) ||
+        !data.tech_stack.every((t) => typeof t === "string")
+      ) {
+        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+      }
+
+      if (
+        !Array.isArray(data.important_files) ||
+        !data.important_files.every((f) => typeof f === "string")
+      ) {
+        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+      }
+
+      if (
+        !Array.isArray(data.quick_start) ||
+        !data.quick_start.every((q) => typeof q === "string")
+      ) {
+        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+      }
+
+      if (
+        !data.developer_insights ||
+        typeof data.developer_insights !== "object" ||
+        Array.isArray(data.developer_insights) ||
+        !Object.values(data.developer_insights).every((v) => typeof v === "string")
+      ) {
+        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+      }
+
+      if (
+        !data.change_plan ||
+        typeof data.change_plan !== "object" ||
+        Array.isArray(data.change_plan) ||
+        !Array.isArray(data.change_plan.files_to_modify) ||
+        !data.change_plan.files_to_modify.every((f) => typeof f === "string") ||
+        !Array.isArray(data.change_plan.steps) ||
+        !data.change_plan.steps.every((s) => typeof s === "string")
+      ) {
+        throw new Error("Unable to generate a valid repository analysis. Please try again.");
       }
 
       setResult(data);

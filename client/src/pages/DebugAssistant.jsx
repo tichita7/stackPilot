@@ -76,8 +76,18 @@ const DebugAssistant = () => {
       if (!response.ok) {
         const errData = await response.json().catch(() => null);
         if (response.status === 401) {
-          const detail = typeof errData?.detail === "string" && errData.detail.trim() ? errData.detail.trim() : "";
-          throw new Error(detail || "Your session has expired or is invalid. Please sign in again.");
+          const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+          const ALLOWED_AUTH_MESSAGES = [
+            "Authentication token required. Please sign in.",
+            "Firebase token has expired. Please sign in again.",
+            "Invalid Firebase token.",
+            "Invalid Firebase token: missing UID.",
+            "Token verification unavailable.",
+          ];
+          if (ALLOWED_AUTH_MESSAGES.includes(detail)) {
+            throw new Error(detail);
+          }
+          throw new Error("Your session has expired or is invalid. Please sign in again.");
         }
         if (response.status === 503 && errData?.detail === "Authentication verification temporarily unavailable.") {
           throw new Error("Authentication verification temporarily unavailable.");

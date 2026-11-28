@@ -73,8 +73,18 @@ const ReviewResume = () => {
       if (!response.ok) {
         const errData = await response.json().catch(() => null);
         if (response.status === 401) {
-          const detail = typeof errData?.detail === "string" && errData.detail.trim() ? errData.detail.trim() : "";
-          throw new Error(detail || "Your session has expired or is invalid. Please sign in again.");
+          const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+          const ALLOWED_AUTH_MESSAGES = [
+            "Authentication token required. Please sign in.",
+            "Firebase token has expired. Please sign in again.",
+            "Invalid Firebase token.",
+            "Invalid Firebase token: missing UID.",
+            "Token verification unavailable.",
+          ];
+          if (ALLOWED_AUTH_MESSAGES.includes(detail)) {
+            throw new Error(detail);
+          }
+          throw new Error("Your session has expired or is invalid. Please sign in again.");
         }
         if (response.status === 503 && errData?.detail === "Authentication verification temporarily unavailable.") {
           throw new Error("Authentication verification temporarily unavailable.");
@@ -90,10 +100,76 @@ const ReviewResume = () => {
           }
           throw new Error("Unable to process this PDF. Please upload a valid, readable PDF document.");
         }
+        if (response.status === 502) {
+          const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+          if (detail === "Unable to generate a valid resume analysis. Please try again.") {
+            throw new Error(detail);
+          }
+          throw new Error("Unable to generate a valid resume analysis. Please try again.");
+        }
+        if (response.status === 500) {
+          const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+          if (detail === "Resume analysis service temporarily unavailable.") {
+            throw new Error(detail);
+          }
+          throw new Error("Resume analysis service temporarily unavailable.");
+        }
         throw new Error("Resume parsing service unavailable.");
       }
 
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
+
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        throw new Error("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      // Backward-compatibility: legacy HTTP 200 failure payload check
+      if (
+        data.score === 0 &&
+        Array.isArray(data.strengths) &&
+        data.strengths.length === 0 &&
+        Array.isArray(data.keywords) &&
+        data.keywords.length === 0 &&
+        Array.isArray(data.improvements) &&
+        data.improvements.length === 1 &&
+        typeof data.improvements[0] === "string" &&
+        data.improvements[0] === "Processing failed cleanly. Retrying required."
+      ) {
+        throw new Error("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      // Validate numeric score (finite number in [0, 100])
+      if (
+        typeof data.score !== "number" ||
+        Number.isNaN(data.score) ||
+        !Number.isFinite(data.score) ||
+        data.score < 0 ||
+        data.score > 100
+      ) {
+        throw new Error("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      // Validate string arrays
+      if (
+        !Array.isArray(data.strengths) ||
+        !data.strengths.every((item) => typeof item === "string")
+      ) {
+        throw new Error("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      if (
+        !Array.isArray(data.improvements) ||
+        !data.improvements.every((item) => typeof item === "string")
+      ) {
+        throw new Error("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      if (
+        !Array.isArray(data.keywords) ||
+        !data.keywords.every((item) => typeof item === "string")
+      ) {
+        throw new Error("Unable to generate a valid resume analysis. Please try again.");
+      }
 
       setResult(data);
       setActiveTab("overview");
