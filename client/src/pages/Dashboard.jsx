@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../firebase";
@@ -76,7 +76,6 @@ const Dashboard = () => {
   const INK = "#efefdc";
   const INK2 = "#c4ccc9";
   const BORDER = "#2a2a28";
-  const ACCENT = "#0b880d";
   const TECH_BLUE = "#395aa6";
 
   // ✅ Only block on loading — not on empty analytics

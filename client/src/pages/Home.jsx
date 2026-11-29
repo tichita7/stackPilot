@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { AiToolsData } from "../assets/assets";
 import { onAuthStateChanged } from "firebase/auth";
@@ -90,6 +90,16 @@ const Home = () => {
   const handleGetStarted = () => {
     if (user) navigate("/ai");
     else navigate("/sign-up");
+  };
+
+  const handleNavClick = (section) => {
+    if (section === "tools") {
+      toolsRef.current?.scrollIntoView({ behavior: "smooth" });
+    } else if (section === "why") {
+      document.getElementById("why")?.scrollIntoView({ behavior: "smooth" });
+    } else if (section === "faqs") {
+      document.getElementById("faqs")?.scrollIntoView({ behavior: "smooth" });
+    }
   };
 
   // Mouse parallax
@@ -242,30 +252,14 @@ const Home = () => {
 
         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
           {[
-            {
-              label: "Tools",
-              action: () =>
-                toolsRef.current?.scrollIntoView({ behavior: "smooth" }),
-            },
-            {
-              label: "Why StackPilot",
-              action: () =>
-                document
-                  .getElementById("why")
-                  ?.scrollIntoView({ behavior: "smooth" }),
-            },
-            {
-              label: "FAQs",
-              action: () =>
-                document
-                  .getElementById("faqs")
-                  ?.scrollIntoView({ behavior: "smooth" }),
-            },
-          ].map(({ label, action }) => (
+            { label: "Tools", section: "tools" },
+            { label: "Why StackPilot", section: "why" },
+            { label: "FAQs", section: "faqs" },
+          ].map(({ label, section }) => (
             <button
               key={label}
               className="nav-btn"
-              onClick={action}
+              onClick={() => handleNavClick(section)}
               style={{
                 ...F,
                 fontSize: 12,

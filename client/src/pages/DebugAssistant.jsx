@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import { useState, useEffect } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../firebase";
 import NavLogo from "../components/NavLogo";
@@ -23,9 +23,7 @@ const DebugAssistant = () => {
   const BG = "#252523";
   const PANEL_BG = "#1c1c1a";
   const INK = "#efefdc";
-  const INK2 = "#c4ccc9";
   const BORDER = "#2a2a28";
-  const TECH_BLUE = "#00d2ff";
   const CRISIS_RED = "#c33620";
   const SUCCESS_GREEN = "#4ade80";
 
