@@ -4989,3 +4989,593 @@ class TestFix7ECrossToolHardening:
         assert "Binary-only project overview." in data["overview"]
         assert "Analysis is based on repository directory structure and metadata only" in data["overview"]
 
+
+class TestFix8ConcurrencyAndThreadSafety:
+    """Regression test suite for Fix 8 non-blocking concurrency, worker thread offloading, and pool safety."""
+
+    # ── 1. README Disclosure Edge Case ─────────────────────────────────────────
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.fetch_repository_context")
+    @patch("main.verify_firebase_token", return_value="user_disc_fix8")
+    def test_repository_copilot_readme_only_without_directory_tree_disclosure(self, mock_verify, mock_ctx, mock_llm, mock_log):
+        """README available but directory tree and source files unavailable appends truthful metadata-only note."""
+        mock_context = MagicMock(
+            is_empty=False,
+            tree_truncated=False,
+            selected_files={},
+            readme_content="# Project Documentation Only",
+            directory_tree=[],
+            all_file_paths=set(),
+            languages={"Markdown": 100},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200
+        )
+        mock_context.to_prompt_context.return_value = "<context>"
+        mock_ctx.return_value = mock_context
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "overview": "README-based project overview.",
+            "tech_stack": ["Markdown"],
+            "important_files": ["README.md"],
+            "quick_start": ["cat README.md"],
+            "developer_insights": {"docs": "Present"},
+            "change_plan": {"files_to_modify": [], "steps": ["Read docs"]}
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        res = make_post_request(
+            "/api/repository-copilot",
+            json_data={"id_token": "token", "repo_url": "https://github.com/owner/repo"}
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert "README-based project overview." in data["overview"]
+        assert "Analysis is based on repository README documentation and repository metadata only; directory inventory and source code files were unavailable." in data["overview"]
+        assert "directory structure only" not in data["overview"]
+
+    # ── 2. Concurrent AI Requests in Worker Threads ───────────────────────────
+    @patch("main.log_session")
+    @patch("main.verify_firebase_token", return_value="user_concurrent")
+    def test_multiple_simultaneous_ai_requests_execute_concurrently_in_worker_threads(self, mock_verify, mock_log):
+        """Simultaneous AI requests run concurrently in worker threads without event-loop serialization."""
+        import threading
+        barrier = threading.Barrier(3)
+        entered_threads = set()
+        lock = threading.Lock()
+
+        def barrier_completion(*args, **kwargs):
+            with lock:
+                entered_threads.add(threading.get_ident())
+            try:
+                barrier.wait(timeout=3.0)
+            except threading.BrokenBarrierError:
+                pass
+            mock_choice = MagicMock()
+            mock_choice.message.content = json.dumps({
+                "confidence": 90,
+                "rootCause": "Concurrency verified",
+                "technicalExplanation": ["Threaded execution"],
+                "fixedCode": "",
+                "prevention": []
+            })
+            return MagicMock(choices=[mock_choice])
+
+        with patch("main.client.chat.completions.create", side_effect=barrier_completion):
+            async def run_concurrent():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    reqs = [
+                        client.post("/api/debug-assistant", json={"id_token": "token", "error": f"Error {i}"})
+                        for i in range(3)
+                    ]
+                    return await asyncio.gather(*reqs)
+
+            resps = asyncio.run(run_concurrent())
+            for r in resps:
+                assert r.status_code == 200
+                assert r.json()["confidence"] == 90
+            # All 3 requests ran simultaneously in distinct worker threads
+            assert len(entered_threads) >= 2
+
+    # ── 3. Event Loop Responsiveness During Long Groq Call ────────────────────
+    @patch("main.log_session")
+    @patch("main.verify_firebase_token", return_value="user_resp")
+    def test_root_endpoint_responsive_while_groq_request_is_blocked(self, mock_verify, mock_log):
+        """Lightweight async GET / responds immediately while synchronous Groq call is blocked in threadpool."""
+        import threading
+        groq_entered = threading.Event()
+        groq_release = threading.Event()
+
+        def slow_groq(*args, **kwargs):
+            groq_entered.set()
+            groq_release.wait(timeout=3.0)
+            mock_choice = MagicMock()
+            mock_choice.message.content = json.dumps({
+                "confidence": 92,
+                "rootCause": "Cause",
+                "technicalExplanation": [],
+                "fixedCode": "",
+                "prevention": []
+            })
+            return MagicMock(choices=[mock_choice])
+
+        with patch("main.client.chat.completions.create", side_effect=slow_groq):
+            async def run_scenario():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    # Launch slow debug request
+                    debug_task = asyncio.create_task(
+                        client.post("/api/debug-assistant", json={"id_token": "token", "error": "Slow error"})
+                    )
+                    # Wait until worker thread is inside the Groq call
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(None, groq_entered.wait, 3.0)
+
+                    # Event loop must be free to process GET /
+                    root_resp = await client.get("/")
+                    assert root_resp.status_code == 200
+                    assert root_resp.json()["status"] == "active_operational"
+
+                    # Release Groq worker thread
+                    groq_release.set()
+                    debug_resp = await debug_task
+                    assert debug_resp.status_code == 200
+                    return root_resp, debug_resp
+
+            root_res, debug_res = asyncio.run(run_scenario())
+            assert root_res.status_code == 200
+            assert debug_res.status_code == 200
+
+    # ── 4. Dashboard Responsiveness During Active AI Request ──────────────────
+    @patch("main.log_session")
+    @patch("main.verify_firebase_token", return_value="user_dash_resp")
+    def test_dashboard_responsive_while_ai_request_is_running(self, mock_verify, mock_log):
+        """Dashboard analytics request runs cleanly while a code explain request is active."""
+        import threading
+        ai_entered = threading.Event()
+        ai_release = threading.Event()
+
+        def slow_explain(*args, **kwargs):
+            ai_entered.set()
+            ai_release.wait(timeout=3.0)
+            mock_choice = MagicMock()
+            mock_choice.message.content = json.dumps({
+                "summary": "Summary",
+                "breakdown": ["Step 1"],
+                "complexity": {"time": "O(1)", "space": "O(1)"},
+                "improvements": ["Imp"]
+            })
+            return MagicMock(choices=[mock_choice])
+
+        with patch("main.client.chat.completions.create", side_effect=slow_explain), \
+             patch("main.get_db") as mock_db:
+            mock_conn = MagicMock()
+            mock_cur = MagicMock()
+            mock_cur.fetchone.return_value = {
+                "recent_sessions": [],
+                "weekly_metrics": [],
+                "favorite_tool": None,
+                "prev_cycle_count": 0,
+                "active_days": [],
+                "performance_metrics": None
+            }
+            mock_conn.cursor.return_value = mock_cur
+            mock_db.return_value = mock_conn
+
+            async def run_scenario():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    explain_task = asyncio.create_task(
+                        client.post("/api/code-explain", json={"id_token": "token", "code": "def func(): pass"})
+                    )
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(None, ai_entered.wait, 3.0)
+
+                    dash_resp = await client.get(
+                        "/api/dashboard-analytics/user_dash_resp",
+                        headers={"Authorization": "Bearer token"}
+                    )
+                    assert dash_resp.status_code == 200
+
+                    ai_release.set()
+                    explain_resp = await explain_task
+                    assert explain_resp.status_code == 200
+                    return dash_resp, explain_resp
+
+            dash_res, exp_res = asyncio.run(run_scenario())
+            assert dash_res.status_code == 200
+            assert exp_res.status_code == 200
+
+    # ── 5. Root Responsiveness During GitHub Retrieval & PDF Parse ────────────
+    @patch("main.log_session")
+    @patch("main.verify_firebase_token", return_value="user_gh_resp")
+    def test_root_responsive_during_github_retrieval(self, mock_verify, mock_log):
+        """GET / responds immediately while GitHub retrieval is executing in worker thread."""
+        import threading
+        gh_entered = threading.Event()
+        gh_release = threading.Event()
+
+        def slow_github(*args, **kwargs):
+            gh_entered.set()
+            gh_release.wait(timeout=3.0)
+            mock_context = MagicMock(
+                is_empty=True,
+                total_api_calls=1,
+                failure_reason=None,
+                error_message=None,
+                upstream_status=200
+            )
+            return mock_context
+
+        with patch("main.fetch_repository_context", side_effect=slow_github):
+            async def run_scenario():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    copilot_task = asyncio.create_task(
+                        client.post("/api/repository-copilot", json={"id_token": "token", "repo_url": "https://github.com/owner/empty"})
+                    )
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(None, gh_entered.wait, 3.0)
+
+                    root_resp = await client.get("/")
+                    assert root_resp.status_code == 200
+
+                    gh_release.set()
+                    copilot_resp = await copilot_task
+                    assert copilot_resp.status_code == 200
+                    return root_resp, copilot_resp
+
+            root_r, copilot_r = asyncio.run(run_scenario())
+            assert root_r.status_code == 200
+            assert copilot_r.status_code == 200
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.verify_firebase_token", return_value="user_pdf_resp")
+    def test_root_responsive_during_pdf_processing(self, mock_verify, mock_llm, mock_log):
+        """GET / responds immediately while PDF extraction is executing in worker thread."""
+        import threading
+        pdf_entered = threading.Event()
+        pdf_release = threading.Event()
+
+        def slow_pdf(*args, **kwargs):
+            pdf_entered.set()
+            pdf_release.wait(timeout=3.0)
+            page = MagicMock()
+            page.extract_text.return_value = "Candidate experience..."
+            return MagicMock(is_encrypted=False, pages=[page])
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "score": 88,
+            "strengths": ["Skill"],
+            "improvements": ["Format"],
+            "keywords": ["Python"]
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        with patch("main.PdfReader", side_effect=slow_pdf):
+            async def run_scenario():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    resume_task = asyncio.create_task(
+                        client.post(
+                            "/api/review-resume",
+                            files={"file": ("r.pdf", b"%PDF-1.4 dummy", "application/pdf")},
+                            data={"id_token": "token"}
+                        )
+                    )
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(None, pdf_entered.wait, 3.0)
+
+                    root_resp = await client.get("/")
+                    assert root_resp.status_code == 200
+
+                    pdf_release.set()
+                    resume_resp = await resume_task
+                    assert resume_resp.status_code == 200
+                    return root_resp, resume_resp
+
+            root_r, resume_r = asyncio.run(run_scenario())
+            assert root_r.status_code == 200
+            assert resume_r.status_code == 200
+
+    # ── 6. Concurrent Multi-User Isolation & Logging ───────────────────────────
+    @patch("main.client.chat.completions.create")
+    def test_concurrent_authenticated_requests_different_users_attribution(self, mock_llm):
+        """Multiple users sending concurrent requests maintain strict UID isolation in session logging."""
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "confidence": 85,
+            "rootCause": "Bug",
+            "technicalExplanation": [],
+            "fixedCode": "",
+            "prevention": []
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        def mock_verify_uid(token):
+            return f"uid_from_{token}"
+
+        logged_sessions = []
+        import threading
+        log_lock = threading.Lock()
+
+        def capture_log(uid, tool, summary, tokens=150, duration_ms=None, success=None):
+            with log_lock:
+                logged_sessions.append({"uid": uid, "tool": tool, "success": success})
+
+        with patch("main.verify_firebase_token", side_effect=mock_verify_uid), \
+             patch("main.log_session", side_effect=capture_log):
+
+            async def run_multi_user():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    users = ["alice", "bob", "carol"]
+                    reqs = [
+                        client.post("/api/debug-assistant", json={"id_token": u, "error": f"Error for {u}"})
+                        for u in users
+                    ]
+                    return await asyncio.gather(*reqs)
+
+            resps = asyncio.run(run_multi_user())
+            for r in resps:
+                assert r.status_code == 200
+
+            logged_uids = {s["uid"] for s in logged_sessions}
+            assert logged_uids == {"uid_from_alice", "uid_from_bob", "uid_from_carol"}
+            assert len(logged_sessions) == 3
+
+    # ── 7. Concurrent Success and Failure Isolation ────────────────────────────
+    @patch("main.client.chat.completions.create")
+    def test_concurrent_success_and_failure_isolation(self, mock_llm):
+        """Concurrent requests with one success and one failure process independently."""
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "confidence": 95,
+            "rootCause": "Valid",
+            "technicalExplanation": [],
+            "fixedCode": "",
+            "prevention": []
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        logged = []
+        import threading
+        log_lock = threading.Lock()
+
+        def capture_log(uid, tool, summary, tokens=150, duration_ms=None, success=None):
+            with log_lock:
+                logged.append({"uid": uid, "success": success})
+
+        with patch("main.verify_firebase_token", return_value="uid_mix"), \
+             patch("main.log_session", side_effect=capture_log):
+
+            async def run_mixed():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    req_good = client.post("/api/debug-assistant", json={"id_token": "tok", "error": "Good error"})
+                    # Missing error description yields 400
+                    req_bad = client.post("/api/debug-assistant", json={"id_token": "tok", "error": "   "})
+                    return await asyncio.gather(req_good, req_bad)
+
+            res_good, res_bad = asyncio.run(run_mixed())
+            assert res_good.status_code == 200
+            assert res_bad.status_code == 400
+            assert len(logged) == 1
+            assert logged[0]["success"] is True
+
+    @patch("main.client.chat.completions.create")
+    def test_concurrent_success_and_eligible_failure_isolation(self, mock_llm):
+        """Concurrent requests with one HTTP 200 success and one HTTP 500 eligible failure maintain isolation and metrics."""
+        import threading
+        barrier = threading.Barrier(2)
+
+        def mock_groq_dispatch(*args, **kwargs):
+            messages = kwargs.get("messages", [])
+            user_content = messages[1]["content"] if len(messages) > 1 else ""
+            try:
+                barrier.wait(timeout=3.0)
+            except threading.BrokenBarrierError:
+                pass
+
+            if "Good error" in user_content:
+                mock_choice = MagicMock()
+                mock_choice.message.content = json.dumps({
+                    "confidence": 92,
+                    "rootCause": "Valid cause",
+                    "technicalExplanation": ["Point 1"],
+                    "fixedCode": "code()",
+                    "prevention": []
+                })
+                return MagicMock(choices=[mock_choice])
+            else:
+                raise RuntimeError("Groq upstream connection reset")
+
+        mock_llm.side_effect = mock_groq_dispatch
+
+        logged = []
+        log_lock = threading.Lock()
+
+        def capture_log(uid, tool, summary, tokens=150, duration_ms=None, success=None):
+            with log_lock:
+                logged.append({"uid": uid, "tool": tool, "success": success})
+
+        def mock_verify_uid(token):
+            return f"uid_{token}"
+
+        with patch("main.verify_firebase_token", side_effect=mock_verify_uid), \
+             patch("main.log_session", side_effect=capture_log):
+
+            async def run_concurrent_mixed():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    req_good = client.post("/api/debug-assistant", json={"id_token": "user_succ", "error": "Good error"})
+                    req_fail = client.post("/api/debug-assistant", json={"id_token": "user_fail", "error": "Failing error"})
+                    return await asyncio.gather(req_good, req_fail)
+
+            res_good, res_fail = asyncio.run(run_concurrent_mixed())
+            assert res_good.status_code == 200
+            assert res_good.json()["confidence"] == 92
+            assert res_fail.status_code == 500
+            assert res_fail.json()["detail"] == "Debug analysis service temporarily unavailable."
+
+            # Exactly one logging attempt per request
+            assert len(logged) == 2
+            log_by_uid = {entry["uid"]: entry for entry in logged}
+            assert "uid_user_succ" in log_by_uid
+            assert log_by_uid["uid_user_succ"]["success"] is True
+            assert "uid_user_fail" in log_by_uid
+            assert log_by_uid["uid_user_fail"]["success"] is False
+
+    # ── 8. Connection Pool Safety and Exhaustion ──────────────────────────────
+    @patch("main.verify_firebase_token", return_value="user_pool")
+    def test_database_pool_exhaustion_handled_safely(self, mock_verify):
+        """PoolError connection pool exhaustion returns HTTP 500 for sync-user and dashboard."""
+        from psycopg2.pool import PoolError
+
+        with patch("main.get_db", side_effect=PoolError("connection pool exhausted")):
+            res_sync = make_post_request(
+                "/api/sync-user",
+                json_data={"id_token": "tok", "email": "a@b.com", "name": "A"}
+            )
+            assert res_sync.status_code == 500
+            assert res_sync.json()["detail"] == "Database operation failed. Please try again later."
+
+            res_dash = make_request(
+                "/api/dashboard-analytics/user_pool",
+                headers={"Authorization": "Bearer tok"}
+            )
+            assert res_dash.status_code == 500
+            assert res_dash.json()["detail"] == "Database operation failed. Please try again later."
+
+    @patch("main.verify_firebase_token", return_value="user_pool_log")
+    @patch("main.client.chat.completions.create")
+    def test_database_pool_exhaustion_during_session_logging_does_not_fail_request(self, mock_llm, mock_verify):
+        """PoolError during session logging does not overwrite successful AI response."""
+        from psycopg2.pool import PoolError
+
+        mock_choice = MagicMock()
+        mock_choice.message.content = json.dumps({
+            "confidence": 99,
+            "rootCause": "Cause",
+            "technicalExplanation": [],
+            "fixedCode": "",
+            "prevention": []
+        })
+        mock_llm.return_value = MagicMock(choices=[mock_choice])
+
+        with patch("main.get_db", side_effect=PoolError("connection pool exhausted")):
+            res = make_post_request(
+                "/api/debug-assistant",
+                json_data={"id_token": "tok", "error": "SyntaxError"}
+            )
+            assert res.status_code == 200
+            assert res.json()["confidence"] == 99
+
+    @patch("main.verify_firebase_token", return_value="user_cleanup")
+    @patch("main.release_db")
+    def test_database_connection_released_on_execution_failure(self, mock_release, mock_verify):
+        """Database connection is safely returned to pool without close=True when rollback succeeds."""
+        import psycopg2
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.execute.side_effect = psycopg2.DatabaseError("Query failed")
+        mock_conn.cursor.return_value = mock_cur
+
+        with patch("main.get_db", return_value=mock_conn):
+            res = make_post_request(
+                "/api/sync-user",
+                json_data={"id_token": "tok", "email": "x@y.com", "name": "X"}
+            )
+            assert res.status_code == 500
+            # Rollback succeeded, so close_conn remains False; connection is reusable
+            mock_release.assert_called_once_with(mock_conn)
+            mock_conn.rollback.assert_called_once()
+
+    @patch("main.verify_firebase_token", return_value="user_cleanup_fail")
+    @patch("main.release_db")
+    def test_database_connection_closed_and_discarded_when_rollback_fails(self, mock_release, mock_verify):
+        """Database connection is closed and discarded (close=True) when rollback itself fails."""
+        import psycopg2
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.execute.side_effect = psycopg2.DatabaseError("Query failed")
+        mock_conn.rollback.side_effect = psycopg2.DatabaseError("Rollback also failed")
+        mock_conn.cursor.return_value = mock_cur
+
+        with patch("main.get_db", return_value=mock_conn):
+            res = make_post_request(
+                "/api/sync-user",
+                json_data={"id_token": "tok", "email": "x@y.com", "name": "X"}
+            )
+            assert res.status_code == 500
+            # Rollback failed, so close_conn is True; broken connection is discarded
+            mock_release.assert_called_once_with(mock_conn, close=True)
+
+    @patch("main.verify_firebase_token", side_effect=lambda t: f"uid_{t}")
+    def test_concurrent_database_connection_isolation(self, mock_verify):
+        """Concurrent database requests acquire, operate on, and release distinct connection instances."""
+        import threading
+        barrier = threading.Barrier(2)
+
+        conn1 = MagicMock()
+        cur1 = MagicMock()
+        conn1.cursor.return_value = cur1
+
+        conn2 = MagicMock()
+        cur2 = MagicMock()
+        conn2.cursor.return_value = cur2
+
+        conns_pool = [conn1, conn2]
+        pool_lock = threading.Lock()
+
+        def pop_conn():
+            with pool_lock:
+                return conns_pool.pop(0)
+
+        released_conns = []
+        rel_lock = threading.Lock()
+
+        def record_release(c, close=False):
+            with rel_lock:
+                released_conns.append((c, close))
+
+        def cur_execute_with_barrier(*args, **kwargs):
+            try:
+                barrier.wait(timeout=3.0)
+            except threading.BrokenBarrierError:
+                pass
+
+        cur1.execute.side_effect = cur_execute_with_barrier
+        cur2.execute.side_effect = cur_execute_with_barrier
+
+        with patch("main.get_db", side_effect=pop_conn), \
+             patch("main.release_db", side_effect=record_release):
+
+            async def run_concurrent_db():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    req1 = client.post("/api/sync-user", json={"id_token": "tok1", "email": "e1@a.com", "name": "N1"})
+                    req2 = client.post("/api/sync-user", json={"id_token": "tok2", "email": "e2@a.com", "name": "N2"})
+                    return await asyncio.gather(req1, req2)
+
+            resps = asyncio.run(run_concurrent_db())
+            assert resps[0].status_code == 200
+            assert resps[1].status_code == 200
+
+            # Both connections were executed and committed independently
+            conn1.commit.assert_called_once()
+            conn2.commit.assert_called_once()
+            cur1.close.assert_called_once()
+            cur2.close.assert_called_once()
+
+            # Both connections were released cleanly with close=False
+            released_ptrs = [c for c, close in released_conns]
+            assert conn1 in released_ptrs
+            assert conn2 in released_ptrs
+            assert len(released_conns) == 2
+

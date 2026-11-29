@@ -268,7 +268,7 @@ async def root():
 
 # ── User Sync ────────────────────────────────────────────
 @app.post("/api/sync-user")
-async def sync_user(req: UserSyncRequest):
+def sync_user(req: UserSyncRequest):
     uid = verify_firebase_token(req.id_token)
     if not uid:
         raise HTTPException(status_code=401, detail="Valid Firebase token required for sync.")
@@ -316,7 +316,7 @@ async def sync_user(req: UserSyncRequest):
 
 # ── Dashboard Analytics ──────────────────────────────────
 @app.get("/api/dashboard-analytics/{uid}")
-async def get_dashboard_analytics(uid: str, authorization: Optional[str] = Header(None)):
+def get_dashboard_analytics(uid: str, authorization: Optional[str] = Header(None)):
     if not authorization:
         raise HTTPException(status_code=401, detail="Authorization header is required.")
 
@@ -699,7 +699,7 @@ def validate_explain_response(data) -> bool:
 
 # ── Debug ────────────────────────────────────────────────
 @app.post("/api/debug-assistant")
-async def debug(req: DebugRequest):
+def debug(req: DebugRequest):
     uid = verify_firebase_token(req.id_token)
     if not uid:
         raise HTTPException(status_code=401, detail="Authentication token required. Please sign in.")
@@ -797,7 +797,7 @@ Rules: Return ONLY JSON. confidence = 0-100. fixedCode = compilable code only. N
 
 # ── Code Explain ─────────────────────────────────────────
 @app.post("/api/code-explain")
-async def explain(req: CodeRequest):
+def explain(req: CodeRequest):
     uid = verify_firebase_token(req.id_token)
     if not uid:
         raise HTTPException(status_code=401, detail="Authentication token required. Please sign in.")
@@ -955,7 +955,7 @@ def validate_resume_analysis(data) -> bool:
 
 # ── Resume Review ─────────────────────────────────────────
 @app.post("/api/review-resume")
-async def review_resume(id_token: str = Form(""), file: UploadFile = File(...)):
+def review_resume(id_token: str = Form(""), file: UploadFile = File(...)):
     uid = verify_firebase_token(id_token)
     if not uid:
         raise HTTPException(status_code=401, detail="Authentication token required. Please sign in.")
@@ -963,7 +963,7 @@ async def review_resume(id_token: str = Form(""), file: UploadFile = File(...)):
     start_time = time.perf_counter()
     outcome_success = False
     try:
-        pdf_bytes = await file.read()
+        pdf_bytes = file.file.read()
         if not pdf_bytes or len(pdf_bytes.strip()) == 0:
             raise HTTPException(
                 status_code=400,
@@ -1173,7 +1173,7 @@ def normalize_repo_path(raw_path: str) -> str:
 
 
 @app.post("/api/repository-copilot")
-async def repository_copilot(req: RepoRequest):
+def repository_copilot(req: RepoRequest):
     uid = verify_firebase_token(req.id_token)
     if not uid:
         raise HTTPException(status_code=401, detail="Authentication token required. Please sign in.")
@@ -1467,7 +1467,10 @@ CRITICAL RULES:
             disclosures.append("Note: The repository directory inventory was truncated; some files may not be represented in this analysis.")
         if not getattr(ctx, "selected_files", None):
             if getattr(ctx, "readme_content", None):
-                disclosures.append("Note: Analysis is based on repository README documentation and directory structure only; no source code files were inspected.")
+                if getattr(ctx, "directory_tree", None):
+                    disclosures.append("Note: Analysis is based on repository README documentation and directory structure only; no source code files were inspected.")
+                else:
+                    disclosures.append("Note: Analysis is based on repository README documentation and repository metadata only; directory inventory and source code files were unavailable.")
             elif getattr(ctx, "directory_tree", None):
                 disclosures.append("Note: Analysis is based on repository directory structure and metadata only; no README or source code files were inspected.")
             else:
