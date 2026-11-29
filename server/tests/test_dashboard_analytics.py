@@ -3,7 +3,7 @@ import os
 import asyncio
 import base64
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 import pytest
 import httpx
@@ -59,7 +59,7 @@ def make_post_request(
 
 def get_current_ist_date():
     """Returns today's date in Asia/Kolkata (UTC+05:30)."""
-    return (datetime.utcnow() + timedelta(hours=5, minutes=30)).date()
+    return (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).date()
 
 
 class TestDashboardAnalyticsAuthorization:
@@ -5578,4 +5578,238 @@ class TestFix8ConcurrencyAndThreadSafety:
             assert conn1 in released_ptrs
             assert conn2 in released_ptrs
             assert len(released_conns) == 2
+
+
+# ── Fix 9A Timezone Boundaries and UTC Deprecation Regression Tests ─────────
+class TestFix9ATimezoneBoundariesAndUtcDeprecation:
+    """Regression test suite for Fix 9A: UTC-to-IST boundary rollover and datetime deprecation cleanup."""
+
+    @staticmethod
+    def _create_mock_datetime(fixed_utc_dt):
+        class MockDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and fixed_utc_dt.tzinfo is not None:
+                    return fixed_utc_dt.astimezone(tz)
+                return fixed_utc_dt
+        return MockDateTime
+
+    @patch("main.verify_firebase_token", return_value="user_boundary_a")
+    def test_dashboard_analytics_utc_to_ist_boundary_case_a(self, mock_verify):
+        """Case A: UTC 2026-11-28 18:29:59 -> IST 2026-11-28 23:59:59 (Expected IST date: 2026-11-28)."""
+        from datetime import date
+        fixed_utc = datetime(2026, 11, 28, 18, 29, 59, tzinfo=timezone.utc)
+        mock_dt = self._create_mock_datetime(fixed_utc)
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchone.return_value = {
+            "recent_sessions": [],
+            "weekly_metrics": [],
+            "favorite_tool": None,
+            "prev_cycle_count": 0,
+            "active_days": [],
+            "performance_metrics": None
+        }
+        mock_conn.cursor.return_value = mock_cur
+
+        with patch("main.datetime", mock_dt), \
+             patch("main.get_db", return_value=mock_conn):
+            res = make_request(
+                "/api/dashboard-analytics/user_boundary_a",
+                headers={"Authorization": "Bearer tok"}
+            )
+            assert res.status_code == 200
+            data = res.json()
+
+            # Verify query date parameters passed to PostgreSQL
+            mock_cur.execute.assert_called_once()
+            params = mock_cur.execute.call_args[0][1]
+            current_cycle_start = params[2]
+            current_cycle_end = params[3]
+            prev_cycle_start = params[6]
+            prev_cycle_end = params[7]
+
+            assert current_cycle_end == date(2026, 11, 28)
+            assert current_cycle_start == date(2026, 11, 22)
+            assert prev_cycle_end == date(2026, 11, 21)
+            assert prev_cycle_start == date(2026, 11, 15)
+
+            # Verify chart ends on Saturday 2026-11-28
+            chart_days = [d["day"] for d in data["time_series_7d"]]
+            assert chart_days == ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+    @patch("main.verify_firebase_token", return_value="user_boundary_b")
+    def test_dashboard_analytics_utc_to_ist_boundary_case_b(self, mock_verify):
+        """Case B: UTC 2026-11-28 18:30:00 -> IST 2026-11-29 00:00:00 (Expected IST date: 2026-11-29)."""
+        from datetime import date
+        fixed_utc = datetime(2026, 11, 28, 18, 30, 0, tzinfo=timezone.utc)
+        mock_dt = self._create_mock_datetime(fixed_utc)
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchone.return_value = {
+            "recent_sessions": [],
+            "weekly_metrics": [],
+            "favorite_tool": None,
+            "prev_cycle_count": 0,
+            "active_days": [],
+            "performance_metrics": None
+        }
+        mock_conn.cursor.return_value = mock_cur
+
+        with patch("main.datetime", mock_dt), \
+             patch("main.get_db", return_value=mock_conn):
+            res = make_request(
+                "/api/dashboard-analytics/user_boundary_b",
+                headers={"Authorization": "Bearer tok"}
+            )
+            assert res.status_code == 200
+            data = res.json()
+
+            params = mock_cur.execute.call_args[0][1]
+            current_cycle_start = params[2]
+            current_cycle_end = params[3]
+            prev_cycle_start = params[6]
+            prev_cycle_end = params[7]
+
+            assert current_cycle_end == date(2026, 11, 29)
+            assert current_cycle_start == date(2026, 11, 23)
+            assert prev_cycle_end == date(2026, 11, 22)
+            assert prev_cycle_start == date(2026, 11, 16)
+
+            # Rollover: chart now ends on Sunday 2026-11-29
+            chart_days = [d["day"] for d in data["time_series_7d"]]
+            assert chart_days == ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+    @patch("main.verify_firebase_token", return_value="user_boundary_c")
+    def test_dashboard_analytics_utc_to_ist_boundary_case_c(self, mock_verify):
+        """Case C: UTC 2026-11-28 23:59:59 -> IST 2026-11-29 05:29:59 (Expected IST date: 2026-11-29)."""
+        from datetime import date
+        fixed_utc = datetime(2026, 11, 28, 23, 59, 59, tzinfo=timezone.utc)
+        mock_dt = self._create_mock_datetime(fixed_utc)
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchone.return_value = {
+            "recent_sessions": [],
+            "weekly_metrics": [],
+            "favorite_tool": None,
+            "prev_cycle_count": 0,
+            "active_days": [],
+            "performance_metrics": None
+        }
+        mock_conn.cursor.return_value = mock_cur
+
+        with patch("main.datetime", mock_dt), \
+             patch("main.get_db", return_value=mock_conn):
+            res = make_request(
+                "/api/dashboard-analytics/user_boundary_c",
+                headers={"Authorization": "Bearer tok"}
+            )
+            assert res.status_code == 200
+            data = res.json()
+
+            params = mock_cur.execute.call_args[0][1]
+            current_cycle_end = params[3]
+            assert current_cycle_end == date(2026, 11, 29)
+
+    @patch("main.verify_firebase_token", return_value="user_boundary_d")
+    def test_dashboard_analytics_utc_to_ist_boundary_case_d(self, mock_verify):
+        """Case D: UTC 2026-11-29 00:00:00 -> IST 2026-11-29 05:30:00 (Expected IST date: 2026-11-29)."""
+        from datetime import date
+        fixed_utc = datetime(2026, 11, 29, 0, 0, 0, tzinfo=timezone.utc)
+        mock_dt = self._create_mock_datetime(fixed_utc)
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchone.return_value = {
+            "recent_sessions": [],
+            "weekly_metrics": [],
+            "favorite_tool": None,
+            "prev_cycle_count": 0,
+            "active_days": [],
+            "performance_metrics": None
+        }
+        mock_conn.cursor.return_value = mock_cur
+
+        with patch("main.datetime", mock_dt), \
+             patch("main.get_db", return_value=mock_conn):
+            res = make_request(
+                "/api/dashboard-analytics/user_boundary_d",
+                headers={"Authorization": "Bearer tok"}
+            )
+            assert res.status_code == 200
+            data = res.json()
+
+            params = mock_cur.execute.call_args[0][1]
+            current_cycle_end = params[3]
+            assert current_cycle_end == date(2026, 11, 29)
+
+    @patch("main.verify_firebase_token", return_value="user_streak_pop")
+    def test_dashboard_streak_and_momentum_under_deterministic_ist_date(self, mock_verify):
+        """Dashboard streak continuity and momentum calculations under deterministic IST date."""
+        fixed_utc = datetime(2026, 11, 29, 0, 0, 0, tzinfo=timezone.utc)
+        mock_dt = self._create_mock_datetime(fixed_utc)
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchone.return_value = {
+            "recent_sessions": [
+                {"tool": "code-explain", "input_summary": "Summary", "tokens_used": 180, "created_at": "2026-11-29T10:00:00"}
+            ],
+            "weekly_metrics": [
+                {"session_date": "2026-11-29", "total_count": 2},
+                {"session_date": "2026-11-28", "total_count": 2}
+            ],
+            "favorite_tool": {"tool": "code-explain", "count": 4},
+            "prev_cycle_count": 2,
+            "active_days": ["2026-11-29", "2026-11-28", "2026-11-27"],
+            "performance_metrics": None
+        }
+        mock_conn.cursor.return_value = mock_cur
+
+        with patch("main.datetime", mock_dt), \
+             patch("main.get_db", return_value=mock_conn):
+            res = make_request(
+                "/api/dashboard-analytics/user_streak_pop",
+                headers={"Authorization": "Bearer tok"}
+            )
+            assert res.status_code == 200
+            metrics = res.json()["metrics"]
+            assert metrics["streak_count"] == "3 Days Active"
+            assert metrics["workspace_momentum"] == "+100% growth vs last cycle"
+            assert metrics["favorite_assistant"] == "Code-Explain (4 runs)"
+
+    @patch("main.verify_firebase_token", return_value="user_zero_act")
+    def test_dashboard_zero_activity_under_deterministic_ist_date(self, mock_verify):
+        """Dashboard zero-activity behavior under deterministic IST date."""
+        fixed_utc = datetime(2026, 11, 28, 18, 29, 59, tzinfo=timezone.utc)
+        mock_dt = self._create_mock_datetime(fixed_utc)
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchone.return_value = {
+            "recent_sessions": None,
+            "weekly_metrics": None,
+            "favorite_tool": None,
+            "prev_cycle_count": 0,
+            "active_days": [],
+            "performance_metrics": None
+        }
+        mock_conn.cursor.return_value = mock_cur
+
+        with patch("main.datetime", mock_dt), \
+             patch("main.get_db", return_value=mock_conn):
+            res = make_request(
+                "/api/dashboard-analytics/user_zero_act",
+                headers={"Authorization": "Bearer tok"}
+            )
+            assert res.status_code == 200
+            data = res.json()
+            metrics = data["metrics"]
+            assert metrics["streak_count"] == "0 Days Active"
+            assert metrics["workspace_momentum"] == "+0% growth vs last cycle"
+            assert metrics["favorite_assistant"] == "None (0 runs)"
+            assert sum(d["total"] for d in data["time_series_7d"]) == 0
 

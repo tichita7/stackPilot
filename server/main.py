@@ -6,7 +6,7 @@ from groq import Groq
 from dotenv import load_dotenv
 from pypdf import PdfReader, errors as pypdf_errors
 from io import BytesIO
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from psycopg2.extras import RealDictCursor
 from psycopg2 import pool
 import firebase_admin
@@ -335,7 +335,7 @@ def get_dashboard_analytics(uid: str, authorization: Optional[str] = Header(None
     conn = None
     close_conn = False
     try:
-        ist_now = datetime.utcnow() + timedelta(hours=5, minutes=30)
+        ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
         today_ist = ist_now.date()
         days_array = [(today_ist - timedelta(days=i)) for i in range(6, -1, -1)]
 
