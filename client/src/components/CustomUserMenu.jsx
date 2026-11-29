@@ -8,10 +8,53 @@ const INK2 = "#9b9b98";
 const BORDER = "#2a2a28";
 const ACCENT = "#E8572A";
 
+const getFirstChar = (str) => {
+  if (!str) return "";
+  const chars = Array.from(str);
+  return chars[0] || "";
+};
+
+const getInitials = (displayName, email) => {
+  if (typeof displayName === "string" && displayName.trim().length > 0) {
+    const parts = displayName.trim().split(/\s+/);
+    if (parts.length >= 2 && parts[0] && parts[parts.length - 1]) {
+      const first = getFirstChar(parts[0]);
+      const last = getFirstChar(parts[parts.length - 1]);
+      const combined = (first + last).toUpperCase();
+      return Array.from(combined).slice(0, 2).join("");
+    }
+    const first = getFirstChar(parts[0]);
+    const single = first.toUpperCase();
+    return Array.from(single).slice(0, 2).join("");
+  }
+  if (typeof email === "string" && email.trim().length > 0) {
+    const first = getFirstChar(email.trim());
+    return Array.from(first.toUpperCase()).slice(0, 2).join("");
+  }
+  return "U";
+};
+
 const CustomUserMenu = ({ user }) => {
   const [open, setOpen] = useState(false);
   const ref = useRef();
   const navigate = useNavigate();
+
+  const validPhotoUrl =
+    user && typeof user.photoURL === "string" && user.photoURL.trim().length > 0
+      ? user.photoURL.trim()
+      : null;
+
+  // Composite key representing current user session and normalized photo URL
+  const currentKey = user ? `${user.uid || ""}:${validPhotoUrl || ""}` : null;
+
+  const [prevKey, setPrevKey] = useState(currentKey);
+  const [imageFailed, setImageFailed] = useState(false);
+
+  // Synchronously reset failure state when user identity or photoURL changes
+  if (prevKey !== currentKey) {
+    setPrevKey(currentKey);
+    setImageFailed(false);
+  }
 
   useEffect(() => {
     const handler = (e) => {
@@ -23,9 +66,61 @@ const CustomUserMenu = ({ user }) => {
 
   if (!user) return null;
 
+  const shouldShowImage = Boolean(validPhotoUrl && !imageFailed);
+  const initials = getInitials(user.displayName, user.email);
+
   const handleSignOut = async () => {
     await signOut(auth);
     navigate("/");
+  };
+
+  const renderAvatar = (size) => {
+    if (shouldShowImage) {
+      return (
+        <img
+          key={validPhotoUrl}
+          src={validPhotoUrl}
+          alt={user.displayName || "User"}
+          onError={(e) => {
+            const src = e.currentTarget.currentSrc || e.currentTarget.src;
+            if (!validPhotoUrl || src === validPhotoUrl || src.endsWith(validPhotoUrl)) {
+              setImageFailed(true);
+            }
+          }}
+          style={{
+            width: size,
+            height: size,
+            borderRadius: "50%",
+            objectFit: "cover",
+            display: "block",
+            flexShrink: 0,
+          }}
+        />
+      );
+    }
+    return (
+      <div
+        aria-hidden="true"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: "50%",
+          backgroundColor: "#2a63e8",
+          color: "#ffffff",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          fontFamily: "'Syne', sans-serif",
+          fontWeight: 700,
+          fontSize: size === 26 ? 11 : 13,
+          lineHeight: 1,
+          userSelect: "none",
+          flexShrink: 0,
+        }}
+      >
+        {initials}
+      </div>
+    );
   };
 
   return (
@@ -46,19 +141,7 @@ const CustomUserMenu = ({ user }) => {
         onMouseEnter={(e) => (e.currentTarget.style.borderColor = "#555")}
         onMouseLeave={(e) => (e.currentTarget.style.borderColor = BORDER)}
       >
-        <img
-          src={
-            user.photoURL ||
-            `https://ui-avatars.com/api/?name=${user.displayName}&background=2a63e8&color=fff`
-          }
-          alt={user.displayName}
-          style={{
-            width: 26,
-            height: 26,
-            borderRadius: "50%",
-            objectFit: "cover",
-          }}
-        />
+        {renderAvatar(26)}
         <span
           style={{
             fontFamily: "'Syne', sans-serif",
@@ -109,19 +192,7 @@ const CustomUserMenu = ({ user }) => {
               gap: 10,
             }}
           >
-            <img
-              src={
-                user.photoURL ||
-                `https://ui-avatars.com/api/?name=${user.displayName}&background=2a63e8&color=fff`
-              }
-              alt={user.displayName}
-              style={{
-                width: 34,
-                height: 34,
-                borderRadius: "50%",
-                objectFit: "cover",
-              }}
-            />
+            {renderAvatar(34)}
             <div>
               <div
                 style={{
