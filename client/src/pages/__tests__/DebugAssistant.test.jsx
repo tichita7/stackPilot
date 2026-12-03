@@ -1,0 +1,1732 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+} from "react-router-dom";
+
+const { mockOnAuthStateChanged, mockSignOut } = vi.hoisted(() => ({
+  mockOnAuthStateChanged: vi.fn(),
+  mockSignOut: vi.fn(),
+}));
+
+vi.mock("firebase/auth", () => ({
+  onAuthStateChanged: mockOnAuthStateChanged,
+  signOut: mockSignOut,
+}));
+
+import { auth } from "../../firebase";
+import DebugAssistant from "../DebugAssistant";
+
+// Module-level expression matches DebugAssistant.jsx:8; testing both branches
+// independently without vi.resetModules() (dual-React risk) is a known limitation.
+const EXPECTED_API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oom6.onrender.com";
+const EXPECTED_ENDPOINT = `${EXPECTED_API_BASE_URL}/api/debug-assistant`;
+
+const ERROR_PLACEHOLDER =
+  "Error log string prompt summary (e.g. TypeError: cannot read...)";
+const CODE_PLACEHOLDER = "// Paste the underlying script code context here...";
+const IDLE_SUBMIT_LABEL = "[ REPAIR RUNTIME ERROR → ]";
+const LOADING_SUBMIT_LABEL = "[ RUNNING DIAGNOSTICS... ]";
+const UNAUTHORIZED_ROUTE_PATH = "/ai/debug-assistant";
+
+const ALLOWED_401_MESSAGES = [
+  "Authentication token required. Please sign in.",
+  "Firebase token has expired. Please sign in again.",
+  "Invalid Firebase token.",
+  "Invalid Firebase token: missing UID.",
+  "Token verification unavailable.",
+];
+
+let initialDocumentTitle = "";
+let initialObserverUser = null;
+let authObserverCallback = null;
+let unsubscribeAuthMock = null;
+let queuedFetchHandlers = [];
+let unexpectedSuiteFetchCalls = [];
+let fetchMock = null;
+let pendingDeferred = [];
+
+function LocationDisplay() {
+  const location = useLocation();
+  return <div data-testid="current-path">{location.pathname}</div>;
+}
+
+function DebugAssistantHarness({ initialEntry = UNAUTHORIZED_ROUTE_PATH }) {
+  return (
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <LocationDisplay />
+      <Routes>
+        <Route path="/" element={<div>Home Destination</div>} />
+        <Route path="/ai" element={<div>Dashboard Destination</div>} />
+        <Route
+          path="/ai/repository-copilot"
+          element={<div>Repo CoPilot Destination</div>}
+        />
+        <Route
+          path="/ai/code-explain"
+          element={<div>Code Explain Destination</div>}
+        />
+        <Route
+          path="/ai/review-resume"
+          element={<div>Review Resume Destination</div>}
+        />
+        <Route
+          path="/ai/debug-assistant"
+          element={<DebugAssistant />}
+        />
+      </Routes>
+    </MemoryRouter>
+  );
+}
+
+function createSyntheticUser(overrides = {}) {
+  return {
+    uid: "synthetic-uid-da-001",
+    displayName: "Ada Lovelace",
+    email: "ada@example.test",
+    photoURL: null,
+    getIdToken: vi.fn().mockResolvedValue("synthetic-id-token-001"),
+    ...overrides,
+  };
+}
+
+function createValidDebugPayload(overrides = {}) {
+  return {
+    confidence: 94,
+    rootCause: "Attempted property access on an undefined session payload.",
+    technicalExplanation: [
+      "The response object arrived without a nested profile property.",
+      "Execution threw TypeError before defensive validation.",
+    ],
+    fixedCode: "const userName = payload?.profile?.name ?? 'Guest';",
+    prevention: [
+      "Validate API payloads before dereferencing nested objects.",
+      "Add unit tests covering nullish server payloads.",
+    ],
+    ...overrides,
+  };
+}
+
+function createDeferred(fallbackCleanupValue) {
+  let resolve;
+  let reject;
+  let settled = false;
+  const promise = new Promise((res, rej) => {
+    resolve = (value) => {
+      if (!settled) {
+        settled = true;
+        res(value);
+      }
+    };
+    reject = (reason) => {
+      if (!settled) {
+        settled = true;
+        rej(reason);
+      }
+    };
+  });
+  const entry = {
+    promise,
+    resolve,
+    reject,
+    isSettled: () => settled,
+    safeCleanup: () => {
+      if (!settled) {
+        resolve(fallbackCleanupValue);
+      }
+    },
+  };
+  pendingDeferred.push(entry);
+  return entry;
+}
+
+function enqueueFetchHandler(run, { optional = false } = {}) {
+  const entry = { run, optional };
+  queuedFetchHandlers.push(entry);
+  return entry;
+}
+
+function enqueueJsonResponse(body, status = 200) {
+  enqueueFetchHandler(
+    async () =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      }),
+  );
+}
+
+function enqueueOptionalJsonResponse(body, status = 200) {
+  return enqueueFetchHandler(
+    async () =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      }),
+    { optional: true },
+  );
+}
+
+function discardUnusedOptionalHandler(entry) {
+  const unconsumedRequired = queuedFetchHandlers.filter(
+    (item) => !item.optional,
+  );
+  expect(unconsumedRequired).toHaveLength(0);
+  if (entry?.optional) {
+    const idx = queuedFetchHandlers.indexOf(entry);
+    if (idx !== -1) {
+      queuedFetchHandlers.splice(idx, 1);
+    }
+  }
+}
+
+function enqueueTextResponse(
+  text,
+  status = 500,
+  contentType = "text/html",
+) {
+  enqueueFetchHandler(
+    async () =>
+      new Response(text, {
+        status,
+        headers: { "Content-Type": contentType },
+      }),
+  );
+}
+
+function enqueueResponseDouble({ ok, status, json }) {
+  enqueueFetchHandler(async () => ({
+    ok,
+    status,
+    json,
+  }));
+}
+
+function enqueueFetchRejection(error) {
+  enqueueFetchHandler(async () => {
+    throw error;
+  });
+}
+
+function enqueueDeferredFetch(deferred) {
+  const handler = vi.fn(() => deferred.promise);
+  enqueueFetchHandler(handler);
+  return handler;
+}
+
+function renderDebugAssistant() {
+  return render(<DebugAssistantHarness />);
+}
+
+function renderAuthenticatedDebugAssistant(userOverrides = {}) {
+  const syntheticUser = createSyntheticUser(userOverrides);
+  initialObserverUser = syntheticUser;
+  auth.currentUser = syntheticUser;
+  const rendered = renderDebugAssistant();
+  return { ...rendered, syntheticUser };
+}
+
+function emitAuthUser(nextUser, { syncCurrentUser = true } = {}) {
+  if (syncCurrentUser) {
+    auth.currentUser = nextUser;
+  }
+  act(() => {
+    if (authObserverCallback) {
+      authObserverCallback(nextUser);
+    }
+  });
+}
+
+async function fillAndSubmitError(user, errorText, { codeText, language } = {}) {
+  const errorInput = screen.getByPlaceholderText(ERROR_PLACEHOLDER);
+  await user.clear(errorInput);
+  if (errorText.length > 0) {
+    await user.type(errorInput, errorText);
+  }
+  if (codeText !== undefined) {
+    const codeArea = screen.getByPlaceholderText(CODE_PLACEHOLDER);
+    await user.clear(codeArea);
+    if (codeText.length > 0) {
+      await user.type(codeArea, codeText);
+    }
+  }
+  if (language !== undefined) {
+    await user.selectOptions(screen.getByRole("combobox"), language);
+  }
+  await user.click(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }));
+}
+
+describe("DebugAssistant", () => {
+  beforeEach(() => {
+    initialDocumentTitle = document.title;
+    initialObserverUser = null;
+    authObserverCallback = null;
+    unsubscribeAuthMock = vi.fn();
+    pendingDeferred = [];
+    queuedFetchHandlers = [];
+    unexpectedSuiteFetchCalls = [];
+
+    mockOnAuthStateChanged.mockImplementation((_authObj, callback) => {
+      authObserverCallback = callback;
+      callback(initialObserverUser);
+      return unsubscribeAuthMock;
+    });
+    mockSignOut.mockResolvedValue(undefined);
+
+    fetchMock = vi.fn(async (input, init = {}) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input && typeof input.url === "string"
+              ? input.url
+              : String(input);
+      const method = String(
+        init?.method || (typeof input === "object" && input?.method) || "GET",
+      ).toUpperCase();
+
+      if (url !== EXPECTED_ENDPOINT || method !== "POST") {
+        unexpectedSuiteFetchCalls.push(`${method} ${url}`);
+        return Promise.reject(
+          new Error(
+            `Unexpected fetch target in DebugAssistant suite: ${method} ${url}`,
+          ),
+        );
+      }
+
+      if (queuedFetchHandlers.length === 0) {
+        unexpectedSuiteFetchCalls.push(`${method} ${url} (empty queue)`);
+        return Promise.reject(
+          new Error(
+            `Unexpected fetch request in DebugAssistant suite: ${method} ${url}`,
+          ),
+        );
+      }
+      const nextEntry = queuedFetchHandlers.shift();
+      return nextEntry.run(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(async (context) => {
+    let deferredCleanupError = null;
+    try {
+      const activeDeferreds = [];
+      while (pendingDeferred.length > 0) {
+        const entry = pendingDeferred.pop();
+        if (!entry.isSettled()) {
+          activeDeferreds.push(entry);
+        }
+      }
+      if (activeDeferreds.length > 0) {
+        await act(async () => {
+          for (const entry of activeDeferreds) {
+            entry.safeCleanup();
+          }
+          await Promise.allSettled(
+            activeDeferreds.map((entry) => entry.promise),
+          );
+          await Promise.resolve();
+        });
+      }
+    } catch (err) {
+      deferredCleanupError = err;
+    } finally {
+      document.title = initialDocumentTitle;
+    }
+
+    if (deferredCleanupError) {
+      throw deferredCleanupError;
+    }
+    if (unexpectedSuiteFetchCalls.length > 0) {
+      throw new Error(
+        `Unexpected fetch call(s) recorded by suite guard: ${unexpectedSuiteFetchCalls.join(", ")}`,
+      );
+    }
+    const unconsumedRequired = queuedFetchHandlers.filter(
+      (entry) => !entry.optional,
+    );
+    if (
+      context?.task?.result?.state !== "fail" &&
+      unconsumedRequired.length > 0
+    ) {
+      throw new Error(
+        `Suite still had ${unconsumedRequired.length} unconsumed required fetch handler(s)`,
+      );
+    }
+  });
+
+  // DA-01
+  it("renders initial UI, options, document title, and omits user menu when signed out", () => {
+    renderDebugAssistant();
+
+    expect(document.title).toBe("StackPilot - Debug Assistant");
+    expect(
+      screen.getByRole("heading", { level: 1, name: /debug assistant/i }),
+    ).toBeInTheDocument();
+
+    const errorInput = screen.getByPlaceholderText(ERROR_PLACEHOLDER);
+    expect(errorInput).toBeRequired();
+    expect(errorInput).toHaveValue("");
+
+    const codeInput = screen.getByPlaceholderText(CODE_PLACEHOLDER);
+    expect(codeInput).not.toBeRequired();
+    expect(codeInput).toHaveValue("");
+
+    const languageSelect = screen.getByRole("combobox");
+    expect(languageSelect).toHaveValue("");
+    const optionValues = within(languageSelect)
+      .getAllByRole("option")
+      .map((opt) => opt.getAttribute("value"));
+    expect(optionValues).toEqual([
+      "",
+      "JavaScript",
+      "TypeScript",
+      "Python",
+      "Java",
+      "C++",
+      "Rust",
+      "Go",
+      "SQL",
+    ]);
+
+    const submitButton = screen.getByRole("button", { name: IDLE_SUBMIT_LABEL });
+    expect(submitButton).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /ada/i })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button")).toHaveLength(5);
+  });
+
+  // DA-02
+  it("subscribes to Firebase auth observer, shows user menu on sign-in, and unsubscribes on unmount", () => {
+    const { unmount } = renderDebugAssistant();
+
+    expect(mockOnAuthStateChanged).toHaveBeenCalledTimes(1);
+    expect(mockOnAuthStateChanged).toHaveBeenCalledWith(
+      auth,
+      expect.any(Function),
+    );
+    expect(screen.queryByRole("button", { name: /ada/i })).not.toBeInTheDocument();
+
+    emitAuthUser(createSyntheticUser());
+    expect(screen.getByRole("button", { name: /ada/i })).toBeInTheDocument();
+
+    unmount();
+    expect(unsubscribeAuthMock).toHaveBeenCalledTimes(1);
+  });
+
+  // DA-03
+  it.each([
+    {
+      label: "Dashboard button",
+      triggerText: "Dashboard",
+      expectedPath: "/ai",
+      expectedDestinationText: "Dashboard Destination",
+    },
+    {
+      label: "Repo CoPilot button",
+      triggerText: "Repo CoPilot",
+      expectedPath: "/ai/repository-copilot",
+      expectedDestinationText: "Repo CoPilot Destination",
+    },
+    {
+      label: "Code Explain button",
+      triggerText: "Code Explain",
+      expectedPath: "/ai/code-explain",
+      expectedDestinationText: "Code Explain Destination",
+    },
+    {
+      label: "Review Resume button",
+      triggerText: "Review Resume",
+      expectedPath: "/ai/review-resume",
+      expectedDestinationText: "Review Resume Destination",
+    },
+    {
+      label: "NavLogo branding",
+      triggerText: "StackPilot",
+      expectedPath: "/",
+      expectedDestinationText: "Home Destination",
+    },
+  ])(
+    "navigates to $expectedPath when clicking $label",
+    async ({ triggerText, expectedPath, expectedDestinationText }) => {
+      const user = userEvent.setup();
+      renderDebugAssistant();
+
+      expect(screen.getByTestId("current-path").textContent).toBe(
+        UNAUTHORIZED_ROUTE_PATH,
+      );
+
+      await user.click(screen.getByText(triggerText));
+
+      expect(screen.getByTestId("current-path").textContent).toBe(expectedPath);
+      expect(screen.getByText(expectedDestinationText)).toBeInTheDocument();
+    },
+  );
+
+  // DA-04
+  it("blocks empty required input on user click and direct form submit without auth or network calls", async () => {
+    const user = userEvent.setup();
+    const { syntheticUser } = renderAuthenticatedDebugAssistant();
+
+    const submitButton = screen.getByRole("button", { name: IDLE_SUBMIT_LABEL });
+    await user.click(submitButton);
+
+    const errorInput = screen.getByPlaceholderText(ERROR_PLACEHOLDER);
+    const form = errorInput.closest("form");
+    expect(form).not.toBeNull();
+    fireEvent.submit(form);
+
+    expect(syntheticUser.getIdToken).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(submitButton).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: LOADING_SUBMIT_LABEL }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("current-path").textContent).toBe(
+      UNAUTHORIZED_ROUTE_PATH,
+    );
+  });
+
+  // DA-05
+  it("skips getIdToken and fetch calls on whitespace-only error input without entering loading state", async () => {
+    const user = userEvent.setup();
+    const { syntheticUser } = renderAuthenticatedDebugAssistant();
+
+    await fillAndSubmitError(user, "   \t\n  ");
+
+    expect(syntheticUser.getIdToken).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: LOADING_SUBMIT_LABEL }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("current-path").textContent).toBe(
+      UNAUTHORIZED_ROUTE_PATH,
+    );
+  });
+
+  // DA-06
+  it("shows exact error and makes no fetch calls when auth.currentUser is missing", async () => {
+    const user = userEvent.setup();
+    // Deliberately keep UI user null and auth.currentUser null
+    renderDebugAssistant();
+
+    await fillAndSubmitError(user, "NullPointerException");
+
+    expect(
+      screen.getByText(
+        "Telemetry Fault: Authentication required. Please sign in to use this tool.",
+      ),
+    ).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+    expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    expect(mockSignOut).not.toHaveBeenCalled();
+    expect(screen.getByTestId("current-path").textContent).toBe(
+      UNAUTHORIZED_ROUTE_PATH,
+    );
+  });
+
+  // DA-07
+  it("shows exact session verification error and aborts fetch when getIdToken rejects", async () => {
+    const user = userEvent.setup();
+    const getIdToken = vi
+      .fn()
+      .mockRejectedValue(new Error("firebase token refresh offline"));
+    renderAuthenticatedDebugAssistant({ getIdToken });
+
+    await fillAndSubmitError(user, "RangeError: invalid array length");
+
+    expect(getIdToken).toHaveBeenCalledTimes(1);
+    expect(getIdToken).toHaveBeenCalledWith();
+    expect(
+      screen.getByText(
+        "Telemetry Fault: Unable to verify your session. Please sign in again.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/offline/i)).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+    expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    expect(mockSignOut).not.toHaveBeenCalled();
+    expect(screen.getByTestId("current-path").textContent).toBe(
+      UNAUTHORIZED_ROUTE_PATH,
+    );
+  });
+
+  // DA-08
+  it.each([
+    { label: "empty string", tokenValue: "" },
+    { label: "whitespace-only string", tokenValue: "   \t " },
+  ])(
+    "rejects $label token returned by getIdToken without calling fetch",
+    async ({ tokenValue }) => {
+      const user = userEvent.setup();
+      const getIdToken = vi.fn().mockResolvedValue(tokenValue);
+      renderAuthenticatedDebugAssistant({ getIdToken });
+
+      await fillAndSubmitError(user, "SyntaxError: unexpected token");
+
+      expect(getIdToken).toHaveBeenCalledTimes(1);
+      expect(getIdToken).toHaveBeenCalledWith();
+      expect(
+        screen.getByText(
+          "Telemetry Fault: Authentication required. Please sign in again.",
+        ),
+      ).toBeInTheDocument();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+      expect(mockSignOut).not.toHaveBeenCalled();
+      expect(screen.getByTestId("current-path").textContent).toBe(
+        UNAUTHORIZED_ROUTE_PATH,
+      );
+    },
+  );
+
+  // DA-09
+  it("clears previous successful result when a subsequent valid submission fails auth", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    enqueueJsonResponse(createValidDebugPayload());
+    await fillAndSubmitError(user, "TypeError: first error");
+    expect(await screen.findByText("Root Cause Analysis")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Deliberate test of existing handleAnalyze reliance on auth.currentUser
+    auth.currentUser = null;
+    await fillAndSubmitError(user, "TypeError: second error");
+
+    expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Telemetry Fault: Authentication required. Please sign in to use this tool.",
+      ),
+    ).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(mockSignOut).not.toHaveBeenCalled();
+  });
+
+  // DA-10
+  it("sends exact POST payload with default Auto-detect language and optional empty code", async () => {
+    const user = userEvent.setup();
+    const getIdToken = vi.fn().mockResolvedValue("synthetic-token-da10");
+    renderAuthenticatedDebugAssistant({ getIdToken });
+
+    enqueueJsonResponse(createValidDebugPayload());
+    await fillAndSubmitError(user, "TypeError: Cannot read properties of undefined");
+
+    expect(await screen.findByText("Root Cause Analysis")).toBeInTheDocument();
+    expect(getIdToken).toHaveBeenCalledTimes(1);
+    expect(getIdToken).toHaveBeenCalledWith();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const [requestUrl, requestOptions] = fetchMock.mock.calls[0];
+    expect(requestUrl).toBe(EXPECTED_ENDPOINT);
+    expect(requestOptions.method).toBe("POST");
+    expect(requestOptions.headers).toEqual({
+      "Content-Type": "application/json",
+    });
+
+    const parsedBody = JSON.parse(requestOptions.body);
+    expect(Object.keys(parsedBody).sort()).toEqual([
+      "code",
+      "error",
+      "id_token",
+      "language",
+    ]);
+    expect(parsedBody).toEqual({
+      code: "",
+      error: "TypeError: Cannot read properties of undefined",
+      language: "Auto-detect",
+      id_token: "synthetic-token-da10",
+    });
+    expect(queuedFetchHandlers).toHaveLength(0);
+  });
+
+  // DA-11
+  it("preserves untrimmed inputs and sends explicit selected language in request JSON", async () => {
+    const user = userEvent.setup();
+    const getIdToken = vi.fn().mockResolvedValue("synthetic-token-da11");
+    renderAuthenticatedDebugAssistant({ getIdToken });
+
+    enqueueJsonResponse(createValidDebugPayload());
+    await fillAndSubmitError(user, "  ReferenceError: item is not defined  ", {
+      codeText: "  console.log(item);\n",
+      language: "TypeScript",
+    });
+
+    expect(await screen.findByText("Root Cause Analysis")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const parsedBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(parsedBody).toEqual({
+      code: "  console.log(item);\n",
+      error: "  ReferenceError: item is not defined  ",
+      language: "TypeScript",
+      id_token: "synthetic-token-da11",
+    });
+  });
+
+  // DA-12
+  describe("loading state and duplicate UI submission protection", () => {
+    it("locks UI while getIdToken is pending, blocks repeated clicks, and keeps submitted payload after editing", async () => {
+      const user = userEvent.setup();
+      const tokenDeferred = createDeferred("synthetic-token-late");
+      const getIdToken = vi.fn(() => tokenDeferred.promise);
+      renderAuthenticatedDebugAssistant({ getIdToken });
+
+      enqueueJsonResponse(createValidDebugPayload());
+
+      await fillAndSubmitError(user, "Initial pending error", {
+        codeText: "initialCall();",
+        language: "JavaScript",
+      });
+
+      const loadingButton = screen.getByRole("button", {
+        name: LOADING_SUBMIT_LABEL,
+      });
+      expect(loadingButton).toBeDisabled();
+      expect(getIdToken).toHaveBeenCalledTimes(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Repeated clicks while pending must not re-invoke auth or fetch
+      await user.click(loadingButton);
+      await user.click(loadingButton);
+      expect(getIdToken).toHaveBeenCalledTimes(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Editing fields while awaiting getIdToken does not corrupt closure payload
+      await user.type(
+        screen.getByPlaceholderText(ERROR_PLACEHOLDER),
+        " edited later",
+      );
+
+      await act(async () => {
+        tokenDeferred.resolve("synthetic-token-da12a");
+        await tokenDeferred.promise;
+      });
+
+      expect(
+        await screen.findByText("Root Cause Analysis"),
+      ).toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+        code: "initialCall();",
+        error: "Initial pending error",
+        language: "JavaScript",
+        id_token: "synthetic-token-da12a",
+      });
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+    });
+
+    it("locks UI while fetch is pending, ignores repeated clicks, and restores button on failure", async () => {
+      const user = userEvent.setup();
+      const fetchDeferred = createDeferred(
+        new Response("{}", { status: 200 }),
+      );
+      renderAuthenticatedDebugAssistant();
+
+      enqueueDeferredFetch(fetchDeferred);
+      await fillAndSubmitError(user, "Fetch pending error");
+
+      const loadingButton = screen.getByRole("button", {
+        name: LOADING_SUBMIT_LABEL,
+      });
+      expect(loadingButton).toBeDisabled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await user.click(loadingButton);
+      await user.click(loadingButton);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Edit input after fetch was dispatched and confirm sent body stayed intact
+      await user.type(
+        screen.getByPlaceholderText(ERROR_PLACEHOLDER),
+        " + post-dispatch edit",
+      );
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body).error).toBe(
+        "Fetch pending error",
+      );
+
+      await act(async () => {
+        fetchDeferred.resolve(
+          new Response(
+            JSON.stringify({ detail: "Synthetic upstream failure" }),
+            {
+              status: 500,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        );
+        await fetchDeferred.promise;
+      });
+
+      expect(
+        await screen.findByText(
+          "Telemetry Fault: Debug analysis service temporarily unavailable.",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+    });
+
+    it("keeps loading active until response.json() settles and restores UI on resolution", async () => {
+      const user = userEvent.setup();
+      const jsonDeferred = createDeferred(createValidDebugPayload());
+      renderAuthenticatedDebugAssistant();
+
+      enqueueResponseDouble({
+        ok: true,
+        status: 200,
+        json: () => jsonDeferred.promise,
+      });
+
+      await fillAndSubmitError(user, "Slow json stream error");
+
+      const loadingButton = screen.getByRole("button", {
+        name: LOADING_SUBMIT_LABEL,
+      });
+      expect(loadingButton).toBeDisabled();
+      await user.click(loadingButton);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        jsonDeferred.resolve(
+          createValidDebugPayload({ rootCause: "Settled after json stream." }),
+        );
+        await jsonDeferred.promise;
+      });
+
+      expect(
+        await screen.findByText("Settled after json stream."),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+    });
+  });
+
+  // DA-13
+  it.each([
+    ...ALLOWED_401_MESSAGES.map((msg) => ({
+      rawDetail: msg,
+      expectedMessage: msg,
+      caseLabel: msg,
+    })),
+    {
+      rawDetail: "  Invalid Firebase token.  ",
+      expectedMessage: "Invalid Firebase token.",
+      caseLabel: "trimmed allowlisted detail",
+    },
+  ])(
+    "HTTP 401 passes through allowlisted detail: $caseLabel",
+    async ({ rawDetail, expectedMessage }) => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      enqueueJsonResponse({ detail: rawDetail }, 401);
+      await fillAndSubmitError(user, "Crash during auth");
+
+      expect(
+        await screen.findByText(`Telemetry Fault: ${expectedMessage}`),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    },
+  );
+
+  // DA-14
+  it("HTTP 401 hides unrecognized diagnostic details with safe fallback", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    enqueueJsonResponse(
+      { detail: "Internal verifier trace: key-id-9981 failed" },
+      401,
+    );
+    await fillAndSubmitError(user, "Crash during auth");
+
+    expect(
+      await screen.findByText(
+        "Telemetry Fault: Your session has expired or is invalid. Please sign in again.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/key-id-9981/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+    expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+  });
+
+  // DA-15
+  it.each([
+    {
+      caseLabel: "exact recognized 503 detail",
+      rawDetail: "Authentication verification temporarily unavailable.",
+      expectedError: "Authentication verification temporarily unavailable.",
+    },
+    {
+      caseLabel: "unrecognized 503 detail",
+      rawDetail: "Redis backend maintenance window",
+      expectedError: "Telemetry validation diagnostic failure.",
+    },
+    {
+      caseLabel: "whitespace-padded 503 detail fails strict equality",
+      rawDetail: "  Authentication verification temporarily unavailable.  ",
+      expectedError: "Telemetry validation diagnostic failure.",
+    },
+  ])(
+    "HTTP 503 handling for $caseLabel",
+    async ({ rawDetail, expectedError }) => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      enqueueJsonResponse({ detail: rawDetail }, 503);
+      await fillAndSubmitError(user, "Crash on 503");
+
+      expect(
+        await screen.findByText(`Telemetry Fault: ${expectedError}`),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/Redis backend/i)).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    },
+  );
+
+  // DA-16
+  it("HTTP 400 always displays safe error description message and suppresses arbitrary detail", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    enqueueJsonResponse({ detail: "Synthetic SQL trace leak" }, 400);
+    await fillAndSubmitError(user, "Crash on 400");
+
+    expect(
+      await screen.findByText(
+        "Telemetry Fault: Error description is required.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/SQL trace leak/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+  });
+
+  // DA-17
+  it("HTTP 502 always displays safe debug generation failure message", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    enqueueJsonResponse({ detail: "Raw Groq JSON parse stack" }, 502);
+    await fillAndSubmitError(user, "Crash on 502");
+
+    expect(
+      await screen.findByText(
+        "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Groq JSON/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+  });
+
+  // DA-18
+  it("HTTP 500 always displays safe debug service unavailable message", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    enqueueJsonResponse({ detail: "Internal server exception xyz" }, 500);
+    await fillAndSubmitError(user, "Crash on 500");
+
+    expect(
+      await screen.findByText(
+        "Telemetry Fault: Debug analysis service temporarily unavailable.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/exception xyz/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+  });
+
+  // DA-19
+  it.each([403, 404, 422, 429, 504])(
+    "HTTP %i falls back to generic diagnostic failure without exposing body",
+    async (statusCode) => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      enqueueJsonResponse(
+        { detail: `Raw detail for status ${statusCode}` },
+        statusCode,
+      );
+      await fillAndSubmitError(user, `Crash on ${statusCode}`);
+
+      expect(
+        await screen.findByText(
+          "Telemetry Fault: Telemetry validation diagnostic failure.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/Raw detail for/i)).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    },
+  );
+
+  // Unsafe HTTP error bodies matrix (Step 11)
+  it.each([
+    {
+      label: "null JSON body on 401",
+      setupResponse: () => enqueueJsonResponse(null, 401),
+      expectedError:
+        "Telemetry Fault: Your session has expired or is invalid. Please sign in again.",
+    },
+    {
+      label: "empty object on 401",
+      setupResponse: () => enqueueJsonResponse({}, 401),
+      expectedError:
+        "Telemetry Fault: Your session has expired or is invalid. Please sign in again.",
+    },
+    {
+      label: "non-string detail array on 422",
+      setupResponse: () =>
+        enqueueJsonResponse({ detail: [{ msg: "field required" }] }, 422),
+      expectedError:
+        "Telemetry Fault: Telemetry validation diagnostic failure.",
+    },
+    {
+      label: "empty detail string on 401",
+      setupResponse: () => enqueueJsonResponse({ detail: "" }, 401),
+      expectedError:
+        "Telemetry Fault: Your session has expired or is invalid. Please sign in again.",
+    },
+    {
+      label: "whitespace-only detail on 503",
+      setupResponse: () => enqueueJsonResponse({ detail: "   " }, 503),
+      expectedError:
+        "Telemetry Fault: Telemetry validation diagnostic failure.",
+    },
+    {
+      label: "synthetic stack trace on 500",
+      setupResponse: () =>
+        enqueueJsonResponse(
+          { detail: "Traceback (most recent call last): RuntimeError" },
+          500,
+        ),
+      expectedError:
+        "Telemetry Fault: Debug analysis service temporarily unavailable.",
+    },
+    {
+      label: "HTML gateway error page on 502",
+      setupResponse: () =>
+        enqueueTextResponse("<html><body>Bad Gateway</body></html>", 502),
+      expectedError:
+        "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+    },
+    {
+      label: "invalid JSON body on 500",
+      setupResponse: () =>
+        enqueueTextResponse("{not-valid-json", 500, "application/json"),
+      expectedError:
+        "Telemetry Fault: Debug analysis service temporarily unavailable.",
+    },
+    {
+      label: "rejected response.json() on 401",
+      setupResponse: () =>
+        enqueueResponseDouble({
+          ok: false,
+          status: 401,
+          json: () => Promise.reject(new Error("Synthetic parser fault")),
+        }),
+      expectedError:
+        "Telemetry Fault: Your session has expired or is invalid. Please sign in again.",
+    },
+  ])(
+    "safely handles unsafe HTTP error body: $label",
+    async ({ setupResponse, expectedError }) => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      setupResponse();
+      await fillAndSubmitError(user, "Trigger unsafe error body");
+
+      expect(await screen.findByText(expectedError)).toBeInTheDocument();
+      expect(screen.queryByText(/Traceback/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Bad Gateway/i)).not.toBeInTheDocument();
+      expect(
+        screen.queryByText(/Synthetic parser fault/i),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    },
+  );
+
+  // DA-20
+  it("renders visible error state on fetch network rejection, restores button, and allows retry", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    enqueueFetchRejection(new Error("Simulated network failure"));
+    await fillAndSubmitError(user, "Network drop error");
+
+    expect(await screen.findByText(/Telemetry Fault:/)).toBeInTheDocument();
+    expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Retry succeeds cleanly without repeating failure
+    enqueueJsonResponse(createValidDebugPayload());
+    await user.click(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }));
+
+    expect(await screen.findByText("Root Cause Analysis")).toBeInTheDocument();
+    expect(screen.queryByText(/Telemetry Fault:/)).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // DA-21
+  it("cleans up auth listener and settles cleanly when unmounted while getIdToken or fetch is pending", async () => {
+    const consoleErrorSpy = vi.spyOn(console, "error");
+    const user = userEvent.setup();
+
+    // Case A: unmount while getIdToken() is pending
+    const tokenDeferred = createDeferred("late-token-after-unmount");
+    const unauthMount = renderAuthenticatedDebugAssistant({
+      getIdToken: vi.fn(() => tokenDeferred.promise),
+    });
+    await fillAndSubmitError(user, "Pending auth unmount");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    unauthMount.unmount();
+    expect(unsubscribeAuthMock).toHaveBeenCalledTimes(1);
+
+    // Optional handler accounts for post-unmount fetch triggered by late getIdToken settlement
+    // without requiring post-unmount network continuation as desired behavior.
+    const optionalCaseAHandler = enqueueOptionalJsonResponse(
+      createValidDebugPayload(),
+    );
+
+    await act(async () => {
+      tokenDeferred.resolve("late-token-after-unmount");
+      await tokenDeferred.promise;
+    });
+    const caseACallCount = fetchMock.mock.calls.length;
+    expect(caseACallCount).toBeLessThanOrEqual(1);
+    discardUnusedOptionalHandler(optionalCaseAHandler);
+
+    // Case B: unmount while fetch() is pending (keep observer user & auth.currentUser consistent)
+    unsubscribeAuthMock = vi.fn();
+    mockOnAuthStateChanged.mockImplementation((_authObj, callback) => {
+      authObserverCallback = callback;
+      callback(initialObserverUser);
+      return unsubscribeAuthMock;
+    });
+
+    const fetchDeferred = createDeferred(
+      new Response(JSON.stringify(createValidDebugPayload()), { status: 200 }),
+    );
+    const secondUser = createSyntheticUser({ uid: "uid-da21-b" });
+    initialObserverUser = secondUser;
+    auth.currentUser = secondUser;
+    const secondMount = renderDebugAssistant();
+
+    const caseBDeferredSpy = enqueueDeferredFetch(fetchDeferred);
+    await fillAndSubmitError(user, "Pending fetch unmount");
+    expect(fetchMock).toHaveBeenCalledTimes(caseACallCount + 1);
+    expect(caseBDeferredSpy).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole("button", { name: LOADING_SUBMIT_LABEL }),
+    ).toBeDisabled();
+
+    secondMount.unmount();
+    expect(unsubscribeAuthMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      fetchDeferred.resolve(
+        new Response(JSON.stringify(createValidDebugPayload()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await fetchDeferred.promise;
+    });
+
+    expect(queuedFetchHandlers).toHaveLength(0);
+    expect(fetchMock).toHaveBeenCalledTimes(caseACallCount + 1);
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  // DA-22
+  it.each([
+    {
+      label: "null payload",
+      setupResponse: () => enqueueJsonResponse(null, 200),
+      expectedError: "Telemetry Fault: Telemetry validation diagnostic failure.",
+    },
+    {
+      label: "array payload",
+      setupResponse: () => enqueueJsonResponse(["unexpected"], 200),
+      expectedError: "Telemetry Fault: Telemetry validation diagnostic failure.",
+    },
+    {
+      label: "string payload",
+      setupResponse: () => enqueueJsonResponse("unexpected-string", 200),
+      expectedError: "Telemetry Fault: Telemetry validation diagnostic failure.",
+    },
+    {
+      label: "number payload",
+      setupResponse: () => enqueueJsonResponse(42, 200),
+      expectedError: "Telemetry Fault: Telemetry validation diagnostic failure.",
+    },
+    {
+      label: "invalid JSON HTTP 200 body",
+      setupResponse: () =>
+        enqueueTextResponse("not json", 200, "application/json"),
+      expectedError: "Telemetry Fault: Telemetry validation diagnostic failure.",
+    },
+    {
+      label: "empty object payload",
+      setupResponse: () => enqueueJsonResponse({}, 200),
+      expectedError:
+        "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+    },
+  ])(
+    "rejects invalid top-level HTTP 200 body: $label",
+    async ({ setupResponse, expectedError }) => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      setupResponse();
+      await fillAndSubmitError(user, "Check malformed top-level 200");
+
+      expect(await screen.findByText(expectedError)).toBeInTheDocument();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+    },
+  );
+
+  // DA-23
+  it.each([
+    "Unable to analyze error context due to formatting mismatch.",
+    "  Unable to analyze error context due to formatting mismatch.  ",
+  ])(
+    "rejects legacy rootCause sentinel marker (%s)",
+    async (sentinelRootCause) => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      enqueueJsonResponse(
+        createValidDebugPayload({ rootCause: sentinelRootCause }),
+        200,
+      );
+      await fillAndSubmitError(user, "Legacy marker crash");
+
+      expect(
+        await screen.findByText(
+          "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    },
+  );
+
+  // DA-24
+  it.each([
+    {
+      label: "missing confidence",
+      setupResponse: () => {
+        const payload = createValidDebugPayload();
+        delete payload.confidence;
+        enqueueJsonResponse(payload, 200);
+      },
+    },
+    {
+      label: "null confidence",
+      setupResponse: () =>
+        enqueueJsonResponse(createValidDebugPayload({ confidence: null }), 200),
+    },
+    {
+      label: "negative confidence",
+      setupResponse: () =>
+        enqueueJsonResponse(createValidDebugPayload({ confidence: -1 }), 200),
+    },
+    {
+      label: "confidence above 100",
+      setupResponse: () =>
+        enqueueJsonResponse(createValidDebugPayload({ confidence: 101 }), 200),
+    },
+    {
+      label: "boolean confidence",
+      setupResponse: () =>
+        enqueueJsonResponse(createValidDebugPayload({ confidence: true }), 200),
+    },
+    {
+      label: "numeric string confidence",
+      setupResponse: () =>
+        enqueueJsonResponse(createValidDebugPayload({ confidence: "95" }), 200),
+    },
+    {
+      label: "synthetic parser-output NaN confidence (non-JSON double)",
+      setupResponse: () =>
+        enqueueResponseDouble({
+          ok: true,
+          status: 200,
+          json: async () =>
+            createValidDebugPayload({ confidence: Number.NaN }),
+        }),
+    },
+    {
+      label: "synthetic parser-output Infinity confidence (non-JSON double)",
+      setupResponse: () =>
+        enqueueResponseDouble({
+          ok: true,
+          status: 200,
+          json: async () =>
+            createValidDebugPayload({ confidence: Number.POSITIVE_INFINITY }),
+        }),
+    },
+  ])(
+    "rejects invalid confidence in HTTP 200 payload: $label",
+    async ({ setupResponse }) => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      setupResponse();
+      await fillAndSubmitError(user, "Bad confidence payload");
+
+      expect(
+        await screen.findByText(
+          "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+    },
+  );
+
+  // DA-25
+  it.each([
+    {
+      label: "missing rootCause",
+      patch: (p) => {
+        delete p.rootCause;
+      },
+    },
+    {
+      label: "non-string rootCause",
+      patch: (p) => {
+        p.rootCause = 123;
+      },
+    },
+    {
+      label: "empty rootCause",
+      patch: (p) => {
+        p.rootCause = "";
+      },
+    },
+    {
+      label: "whitespace-only rootCause",
+      patch: (p) => {
+        p.rootCause = "   \t  ";
+      },
+    },
+    {
+      label: "missing fixedCode",
+      patch: (p) => {
+        delete p.fixedCode;
+      },
+    },
+    {
+      label: "non-string fixedCode",
+      patch: (p) => {
+        p.fixedCode = null;
+      },
+    },
+  ])(
+    "rejects invalid rootCause or fixedCode: $label",
+    async ({ patch }) => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      const payload = createValidDebugPayload();
+      patch(payload);
+      enqueueJsonResponse(payload, 200);
+      await fillAndSubmitError(user, "Bad string fields");
+
+      expect(
+        await screen.findByText(
+          "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    },
+  );
+
+  // DA-26
+  it.each([
+    {
+      label: "missing technicalExplanation",
+      patch: (p) => {
+        delete p.technicalExplanation;
+      },
+    },
+    {
+      label: "non-array technicalExplanation",
+      patch: (p) => {
+        p.technicalExplanation = "single note";
+      },
+    },
+    {
+      label: "technicalExplanation with non-string item",
+      patch: (p) => {
+        p.technicalExplanation = ["valid", 42];
+      },
+    },
+    {
+      label: "missing prevention",
+      patch: (p) => {
+        delete p.prevention;
+      },
+    },
+    {
+      label: "non-array prevention",
+      patch: (p) => {
+        p.prevention = { step: "avoid nulls" };
+      },
+    },
+    {
+      label: "prevention with non-string item",
+      patch: (p) => {
+        p.prevention = ["valid", null];
+      },
+    },
+  ])(
+    "rejects invalid explanation or prevention array: $label",
+    async ({ patch }) => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      const payload = createValidDebugPayload();
+      patch(payload);
+      enqueueJsonResponse(payload, 200);
+      await fillAndSubmitError(user, "Bad array fields");
+
+      expect(
+        await screen.findByText(
+          "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    },
+  );
+
+  // DA-27
+  it("accepts minimal valid schema with extra fields and clears prior stale result on subsequent malformed 200", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    enqueueJsonResponse({
+      confidence: 100,
+      rootCause: "Synthetic boundary 100 root cause",
+      technicalExplanation: [],
+      prevention: [],
+      fixedCode: "",
+      extraTelemetryMeta: { model: "synthetic", durationMs: 12 },
+    });
+    await fillAndSubmitError(user, "Valid minimal payload");
+
+    expect(await screen.findByText("CONFIDENCE: 100%")).toBeInTheDocument();
+    expect(
+      screen.getByText("Synthetic boundary 100 root cause"),
+    ).toBeInTheDocument();
+
+    // Next malformed 200 clears stale prior result and allows retry
+    enqueueJsonResponse(createValidDebugPayload({ confidence: -5 }), 200);
+    await fillAndSubmitError(user, "Corrupt second response");
+
+    expect(
+      await screen.findByText(
+        "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Synthetic boundary 100 root cause"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+  });
+
+  // DA-28
+  it("renders default Root Cause tab, switches across all four tabs, and unmounts inactive panels", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    const payload = createValidDebugPayload({
+      confidence: 87,
+      rootCause: "Synthetic null dereference in worker queue.",
+      technicalExplanation: ["Frame 1: worker popped null job", "Frame 2: accessed .id"],
+      fixedCode: "if (!job) return null;\nreturn job.id;",
+      prevention: ["Check queue invariants", "Enable strictNullChecks"],
+    });
+    enqueueJsonResponse(payload, 200);
+
+    await fillAndSubmitError(user, "TypeError: Cannot read id");
+
+    // Default Root Cause tab
+    expect(await screen.findByText("Root Cause Analysis")).toBeInTheDocument();
+    expect(screen.getByText("CONFIDENCE: 87%")).toBeInTheDocument();
+    expect(
+      screen.getByText("Synthetic null dereference in worker queue."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Diagnostic Telemetry Notes"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Resolved Code Block")).not.toBeInTheDocument();
+    expect(screen.queryByText("Refactoring Guidelines")).not.toBeInTheDocument();
+
+    // Tab 2: Technical Breakdown
+    await user.click(
+      screen.getByRole("button", { name: "Technical Breakdown" }),
+    );
+    expect(screen.getByText("Diagnostic Telemetry Notes")).toBeInTheDocument();
+    expect(
+      screen.getByText("⚡ Frame 1: worker popped null job"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("⚡ Frame 2: accessed .id"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+
+    // Tab 3: Fixed Solution
+    await user.click(screen.getByRole("button", { name: "Fixed Solution" }));
+    expect(screen.getByText("Resolved Code Block")).toBeInTheDocument();
+    const preElement = screen.getByText(/if \(!job\) return null;/);
+    expect(preElement.tagName).toBe("PRE");
+    expect(preElement.textContent).toBe("if (!job) return null;\nreturn job.id;");
+    expect(
+      screen.queryByText("Diagnostic Telemetry Notes"),
+    ).not.toBeInTheDocument();
+
+    // Tab 4: Prevention Steps
+    await user.click(screen.getByRole("button", { name: "Prevention Steps" }));
+    expect(screen.getByText("Refactoring Guidelines")).toBeInTheDocument();
+    expect(
+      screen.getByText("✔ Check queue invariants"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("✔ Enable strictNullChecks"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Resolved Code Block")).not.toBeInTheDocument();
+  });
+
+  // DA-29
+  it("renders confidence 0%, empty fixedCode fallback notice, and empty arrays without crashing", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    enqueueJsonResponse({
+      confidence: 0,
+      rootCause: "Minimal 0% root cause diagnosis.",
+      technicalExplanation: [],
+      fixedCode: "",
+      prevention: [],
+    });
+
+    await fillAndSubmitError(user, "Low confidence crash");
+
+    expect(await screen.findByText("CONFIDENCE: 0%")).toBeInTheDocument();
+    expect(
+      screen.getByText("Minimal 0% root cause diagnosis."),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "Technical Breakdown" }),
+    );
+    expect(screen.getByText("Diagnostic Telemetry Notes")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Fixed Solution" }));
+    expect(
+      screen.getByText(
+        "No script replacements required to apply this remediation path.",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Prevention Steps" }));
+    expect(screen.getByText("Refactoring Guidelines")).toBeInTheDocument();
+  });
+
+  // DA-30
+  it("recovers cleanly from HTTP, malformed-200, and unauthenticated failures to successful analysis", async () => {
+    const user = userEvent.setup();
+    renderDebugAssistant();
+
+    // 1. Unauthenticated failure -> sign in -> success
+    await fillAndSubmitError(user, "Sequential recovery test");
+    expect(
+      screen.getByText(
+        "Telemetry Fault: Authentication required. Please sign in to use this tool.",
+      ),
+    ).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    emitAuthUser(createSyntheticUser());
+    enqueueJsonResponse(createValidDebugPayload({ confidence: 500 }), 200);
+    await user.click(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }));
+
+    // 2. Malformed HTTP 200 failure -> clears on retry
+    expect(
+      await screen.findByText(
+        "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 3. HTTP 500 failure -> retry succeeds
+    enqueueJsonResponse({ detail: "Temporary 500" }, 500);
+    await user.click(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }));
+    expect(
+      await screen.findByText(
+        "Telemetry Fault: Debug analysis service temporarily unavailable.",
+      ),
+    ).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    enqueueJsonResponse(
+      createValidDebugPayload({ rootCause: "Recovered on retry 3." }),
+      200,
+    );
+    await user.click(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }));
+
+    expect(
+      await screen.findByText("Recovered on retry 3."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Telemetry Fault:/)).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  // DA-31
+  it("clears prior result at resubmission start, resets active tab to Root Cause on new success, and clears result on failure", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    // First valid result -> switch to Prevention Steps tab
+    enqueueJsonResponse(
+      createValidDebugPayload({
+        confidence: 72,
+        rootCause: "First root cause",
+        prevention: ["First prevention tip"],
+      }),
+      200,
+    );
+    await fillAndSubmitError(user, "First error");
+    expect(await screen.findByText("First root cause")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Prevention Steps" }));
+    expect(screen.getByText("✔ First prevention tip")).toBeInTheDocument();
+
+    // Second valid request using deferred fetch to verify prior result clears immediately
+    const secondFetchDeferred = createDeferred(
+      new Response(JSON.stringify(createValidDebugPayload()), { status: 200 }),
+    );
+    enqueueDeferredFetch(secondFetchDeferred);
+
+    await fillAndSubmitError(user, "Second error");
+    expect(screen.queryByText("✔ First prevention tip")).not.toBeInTheDocument();
+    expect(screen.queryByText("Refactoring Guidelines")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: LOADING_SUBMIT_LABEL }),
+    ).toBeDisabled();
+
+    await act(async () => {
+      secondFetchDeferred.resolve(
+        new Response(
+          JSON.stringify(
+            createValidDebugPayload({
+              confidence: 99,
+              rootCause: "Second root cause",
+              prevention: ["Second prevention tip"],
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+      await secondFetchDeferred.promise;
+    });
+
+    // Active tab resets to Root Cause with second response content
+    expect(await screen.findByText("Root Cause Analysis")).toBeInTheDocument();
+    expect(screen.getByText("CONFIDENCE: 99%")).toBeInTheDocument();
+    expect(screen.getByText("Second root cause")).toBeInTheDocument();
+    expect(screen.queryByText("First root cause")).not.toBeInTheDocument();
+    expect(screen.queryByText("✔ First prevention tip")).not.toBeInTheDocument();
+
+    // Subsequent failing request clears Second root cause and shows error
+    enqueueJsonResponse({ detail: "Bad gateway on third request" }, 502);
+    await fillAndSubmitError(user, "Third error");
+
+    expect(
+      await screen.findByText(
+        "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Second root cause")).not.toBeInTheDocument();
+    expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  // DA-32
+  it("integrates with real CustomUserMenu sign-out inside DebugAssistant and navigates home", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant({ displayName: "Ada Lovelace" });
+
+    const menuTrigger = screen.getByRole("button", { name: /ada/i });
+    await user.click(menuTrigger);
+
+    const signOutButton = await screen.findByRole("button", {
+      name: /sign out/i,
+    });
+    await user.click(signOutButton);
+
+    expect(mockSignOut).toHaveBeenCalledTimes(1);
+    expect(mockSignOut).toHaveBeenCalledWith(auth);
+    expect(screen.getByTestId("current-path").textContent).toBe("/");
+    expect(screen.getByText("Home Destination")).toBeInTheDocument();
+  });
+});
