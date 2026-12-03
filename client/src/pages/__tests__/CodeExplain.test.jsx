@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -153,30 +154,6 @@ function enqueueJsonResponse(body, status = 200) {
         headers: { "Content-Type": "application/json" },
       }),
   );
-}
-
-function enqueueOptionalJsonResponse(body, status = 200) {
-  return enqueueFetchHandler(
-    async () =>
-      new Response(JSON.stringify(body), {
-        status,
-        headers: { "Content-Type": "application/json" },
-      }),
-    { optional: true },
-  );
-}
-
-function discardUnusedOptionalHandler(entry) {
-  const unconsumedRequired = queuedFetchHandlers.filter(
-    (item) => !item.optional,
-  );
-  expect(unconsumedRequired).toHaveLength(0);
-  if (entry?.optional) {
-    const idx = queuedFetchHandlers.indexOf(entry);
-    if (idx !== -1) {
-      queuedFetchHandlers.splice(idx, 1);
-    }
-  }
 }
 
 function enqueueTextResponse(
@@ -1666,11 +1643,11 @@ describe("CodeExplain", () => {
   });
 
   // CE-21
-  it("cleans up auth listener and settles cleanly when unmounted while getIdToken or fetch is pending", async () => {
+  it("cleans up auth listener, blocks post-unmount fetch, and aborts active fetch cleanly on unmount", async () => {
     const consoleErrorSpy = vi.spyOn(console, "error");
     const user = userEvent.setup();
 
-    // Case A: unmount while getIdToken() is pending
+    // Case A: unmount while getIdToken() is pending -> zero post-unmount fetch dispatch
     const tokenDeferred = createDeferred("late-token-after-unmount");
     const firstMount = renderAuthenticatedCodeExplain({
       getIdToken: vi.fn(() => tokenDeferred.promise),
@@ -1681,21 +1658,13 @@ describe("CodeExplain", () => {
     firstMount.unmount();
     expect(unsubscribeAuthMock).toHaveBeenCalledTimes(1);
 
-    // Optional handler accounts for post-unmount fetch triggered by late getIdToken settlement
-    // without requiring post-unmount network continuation as desired behavior.
-    const optionalCaseAHandler = enqueueOptionalJsonResponse(
-      createValidExplainPayload(),
-    );
-
     await act(async () => {
       tokenDeferred.resolve("late-token-after-unmount");
       await tokenDeferred.promise;
     });
-    const caseACallCount = fetchMock.mock.calls.length;
-    expect(caseACallCount).toBeLessThanOrEqual(1);
-    discardUnusedOptionalHandler(optionalCaseAHandler);
+    expect(fetchMock).not.toHaveBeenCalled();
 
-    // Case B: unmount while fetch() is pending (keep observer user & auth.currentUser consistent)
+    // Case B: unmount while fetch() is pending -> AbortSignal becomes aborted
     unsubscribeAuthMock = vi.fn();
     mockOnAuthStateChanged.mockImplementation((_authObj, callback) => {
       authObserverCallback = callback;
@@ -1713,14 +1682,18 @@ describe("CodeExplain", () => {
 
     const caseBDeferredSpy = enqueueDeferredFetch(fetchDeferred);
     await fillAndSubmitCode(user, "y = 2;");
-    expect(fetchMock).toHaveBeenCalledTimes(caseACallCount + 1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(caseBDeferredSpy).toHaveBeenCalledTimes(1);
+    const [, requestOptions] = fetchMock.mock.calls[0];
+    expect(requestOptions.signal).toBeInstanceOf(AbortSignal);
+    expect(requestOptions.signal.aborted).toBe(false);
     expect(
       screen.getByRole("button", { name: LOADING_SUBMIT_LABEL }),
     ).toBeDisabled();
 
     secondMount.unmount();
     expect(unsubscribeAuthMock).toHaveBeenCalledTimes(1);
+    expect(requestOptions.signal.aborted).toBe(true);
 
     await act(async () => {
       fetchDeferred.resolve(
@@ -1733,8 +1706,463 @@ describe("CodeExplain", () => {
     });
 
     expect(queuedFetchHandlers).toHaveLength(0);
-    expect(fetchMock).toHaveBeenCalledTimes(caseACallCount + 1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  describe("request lifecycle, session ownership, and cancellation", () => {
+    it("ignores stale response.json and error parsing settlements after unmount", async () => {
+      const consoleErrorSpy = vi.spyOn(console, "error");
+      const user = userEvent.setup();
+
+      const okJsonDeferred = createDeferred(createValidExplainPayload());
+      const firstMount = renderAuthenticatedCodeExplain();
+      enqueueResponseDouble({
+        ok: true,
+        status: 200,
+        json: () => okJsonDeferred.promise,
+      });
+
+      await fillAndSubmitCode(user, "const unmountParse = 1;");
+      firstMount.unmount();
+
+      await act(async () => {
+        okJsonDeferred.resolve(
+          createValidExplainPayload({ summary: "Late stale explain result" }),
+        );
+        await okJsonDeferred.promise;
+      });
+      expect(
+        screen.queryByText("Late stale explain result"),
+      ).not.toBeInTheDocument();
+
+      const errJsonDeferred = createDeferred({ detail: "late error detail" });
+      const secondUser = createSyntheticUser({ uid: "uid-ce-parse-unmount-2" });
+      initialObserverUser = secondUser;
+      auth.currentUser = secondUser;
+      const secondMount = renderCodeExplain();
+      enqueueResponseDouble({
+        ok: false,
+        status: 500,
+        json: () => errJsonDeferred.promise,
+      });
+
+      await fillAndSubmitCode(user, "const unmountErrParse = 2;");
+      secondMount.unmount();
+
+      await act(async () => {
+        errJsonDeferred.reject(new SyntaxError("late parse failure"));
+        try {
+          await errJsonDeferred.promise;
+        } catch {
+          // Settled after unmount
+        }
+      });
+
+      expect(screen.queryByText(/^Error:/)).not.toBeInTheDocument();
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    });
+
+    it("silently discards intentional AbortError on cancellation while preserving safe error on genuine AbortError failure", async () => {
+      const user = userEvent.setup();
+      renderAuthenticatedCodeExplain();
+
+      enqueueFetchRejection(
+        new DOMException("Genuine transport abort", "AbortError"),
+      );
+      await fillAndSubmitCode(user, "const genuineAbort = true;");
+      expect(
+        await screen.findByText("Error: Backend connection failed."),
+      ).toBeInTheDocument();
+
+      enqueueFetchHandler((_url, init) => {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      });
+
+      await fillAndSubmitCode(user, "const intentionalCancel = true;");
+      const userB = createSyntheticUser({ uid: "uid-ce-abort-b" });
+      await act(async () => {
+        emitAuthUser(userB);
+        await Promise.resolve();
+      });
+
+      expect(screen.queryByText(/^Error:/)).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+    });
+
+    it("preserves active request and displayed result across same-UID profile updates", async () => {
+      const user = userEvent.setup();
+      const fetchDeferred = createDeferred(
+        new Response(JSON.stringify(createValidExplainPayload()), { status: 200 }),
+      );
+      const { syntheticUser } = renderAuthenticatedCodeExplain({
+        uid: "uid-ce-same-profile",
+        displayName: "Grace Old",
+      });
+
+      enqueueDeferredFetch(fetchDeferred);
+      await fillAndSubmitCode(user, "const profileKeep = 1;");
+
+      const [, reqOptions] = fetchMock.mock.calls[0];
+      expect(reqOptions.signal.aborted).toBe(false);
+
+      emitAuthUser({
+        ...syntheticUser,
+        displayName: "Grace Updated",
+        photoURL: "https://cdn.example.test/grace-new.jpg",
+      });
+
+      expect(reqOptions.signal.aborted).toBe(false);
+      expect(
+        screen.getByRole("button", { name: LOADING_SUBMIT_LABEL }),
+      ).toBeDisabled();
+
+      await act(async () => {
+        fetchDeferred.resolve(
+          new Response(
+            JSON.stringify(
+              createValidExplainPayload({
+                summary: "Completed across same-UID update.",
+              }),
+            ),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        );
+        await fetchDeferred.promise;
+      });
+
+      expect(
+        await screen.findByText("Completed across same-UID update."),
+      ).toBeInTheDocument();
+
+      emitAuthUser({
+        ...syntheticUser,
+        displayName: "Grace Final",
+      });
+      expect(
+        screen.getByText("Completed across same-UID update."),
+      ).toBeInTheDocument();
+    });
+
+    it.each([
+      { label: "A -> null", mode: "to-null" },
+      { label: "A -> B", mode: "to-other" },
+      { label: "A -> null -> A", mode: "null-reauth" },
+      { label: "A -> B -> A", mode: "switch-reauth" },
+    ])(
+      "clears prior session results/errors, aborts active fetch, and ignores stale non-aborting settlement across $label",
+      async ({ label, mode }) => {
+        const user = userEvent.setup();
+        const userA = createSyntheticUser({
+          uid: "uid-ce-trans-a",
+          displayName: "Alice Alpha",
+        });
+        let stepCounter = 0;
+        const triggerTransition = (currentUser) => {
+          stepCounter += 1;
+          if (mode === "to-null") {
+            emitAuthUser(null);
+            return null;
+          }
+          if (mode === "to-other") {
+            const next = createSyntheticUser({
+              uid: `uid-ce-trans-other-${stepCounter}`,
+              displayName: `Bob ${stepCounter}`,
+            });
+            emitAuthUser(next);
+            return next;
+          }
+          if (mode === "null-reauth") {
+            emitAuthUser(null);
+            emitAuthUser(currentUser);
+            return currentUser;
+          }
+          emitAuthUser(
+            createSyntheticUser({
+              uid: `uid-ce-trans-mid-${stepCounter}`,
+              displayName: "Bob Mid",
+            }),
+          );
+          emitAuthUser(currentUser);
+          return currentUser;
+        };
+
+        initialObserverUser = userA;
+        auth.currentUser = userA;
+        renderCodeExplain();
+
+        enqueueJsonResponse(
+          createValidExplainPayload({ summary: `Sensitive summary ${label}` }),
+        );
+        await fillAndSubmitCode(user, "const firstReq = 1;");
+        expect(
+          await screen.findByText(`Sensitive summary ${label}`),
+        ).toBeInTheDocument();
+
+        let activeUser = triggerTransition(userA);
+        expect(
+          screen.queryByText(`Sensitive summary ${label}`),
+        ).not.toBeInTheDocument();
+
+        if (!activeUser) {
+          activeUser = userA;
+          emitAuthUser(userA);
+        }
+
+        const staleTokenDeferred = createDeferred("stale-ce-token-unused");
+        activeUser.getIdToken = vi
+          .fn()
+          .mockImplementationOnce(() => staleTokenDeferred.promise);
+
+        await fillAndSubmitCode(user, "const pendingToken = 2;");
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        activeUser = triggerTransition(activeUser);
+
+        await act(async () => {
+          staleTokenDeferred.resolve("late-invalidated-ce-token");
+          await staleTokenDeferred.promise;
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        if (!activeUser) {
+          activeUser = userA;
+          emitAuthUser(userA);
+        }
+        activeUser.getIdToken = vi.fn().mockResolvedValue("fresh-ce-token-1");
+
+        const ignoredAbortFetch = createDeferred(
+          new Response(JSON.stringify(createValidExplainPayload()), {
+            status: 200,
+          }),
+        );
+        enqueueDeferredFetch(ignoredAbortFetch);
+        await fillAndSubmitCode(user, "const pendingFetchNoAbort = 3;");
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        const [, pendingReqOptions] = fetchMock.mock.calls[1];
+        expect(pendingReqOptions.signal.aborted).toBe(false);
+
+        triggerTransition(activeUser);
+        expect(pendingReqOptions.signal.aborted).toBe(true);
+        expect(
+          screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+        ).toBeEnabled();
+
+        await act(async () => {
+          ignoredAbortFetch.resolve(
+            new Response(
+              JSON.stringify(
+                createValidExplainPayload({ summary: `Stale leak ${label}` }),
+              ),
+              {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              },
+            ),
+          );
+          await ignoredAbortFetch.promise;
+        });
+
+        expect(
+          screen.queryByText(`Stale leak ${label}`),
+        ).not.toBeInTheDocument();
+        expect(screen.queryByText(/^Error:/)).not.toBeInTheDocument();
+      },
+    );
+
+    it.each([
+      {
+        label: "A -> B",
+        transitionToSecond: () =>
+          createSyntheticUser({
+            uid: "uid-ce-conc-b",
+            displayName: "Bob Conc",
+          }),
+      },
+      {
+        label: "A -> null -> A",
+        transitionToSecond: (userA) => {
+          emitAuthUser(null);
+          return userA;
+        },
+      },
+      {
+        label: "A -> B -> A",
+        transitionToSecond: (userA) => {
+          emitAuthUser(
+            createSyntheticUser({ uid: "uid-ce-conc-mid", displayName: "Mid" }),
+          );
+          return userA;
+        },
+      },
+    ])(
+      "allows new session to submit while old request ignores abort and prevents old finally from releasing new lock ($label)",
+      async ({ label, transitionToSecond }) => {
+        const user = userEvent.setup();
+        const userA = createSyntheticUser({
+          uid: "uid-ce-conc-a",
+          displayName: "Alice Conc",
+        });
+        initialObserverUser = userA;
+        auth.currentUser = userA;
+        renderCodeExplain();
+
+        const oldFetchDeferred = createDeferred(
+          new Response(JSON.stringify(createValidExplainPayload()), {
+            status: 200,
+          }),
+        );
+        enqueueDeferredFetch(oldFetchDeferred);
+
+        await fillAndSubmitCode(user, `const oldSess = "${label}";`);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        const nextUser = transitionToSecond(userA);
+        emitAuthUser(nextUser);
+
+        const newFetchDeferred = createDeferred(
+          new Response(JSON.stringify(createValidExplainPayload()), {
+            status: 200,
+          }),
+        );
+        nextUser.getIdToken = vi.fn().mockResolvedValue("new-ce-session-token");
+        enqueueDeferredFetch(newFetchDeferred);
+
+        await fillAndSubmitCode(user, `const newSess = "${label}";`);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        const loadingBtn = screen.getByRole("button", {
+          name: LOADING_SUBMIT_LABEL,
+        });
+        expect(loadingBtn).toBeDisabled();
+
+        await act(async () => {
+          oldFetchDeferred.reject(new Error("old session exploded"));
+          try {
+            await oldFetchDeferred.promise;
+          } catch {
+            // Ignored as stale
+          }
+        });
+
+        expect(
+          screen.getByRole("button", { name: LOADING_SUBMIT_LABEL }),
+        ).toBeDisabled();
+        expect(screen.queryByText(/^Error:/)).not.toBeInTheDocument();
+
+        const form = loadingBtn.closest("form");
+        act(() => {
+          fireEvent.submit(form);
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+
+        await act(async () => {
+          newFetchDeferred.resolve(
+            new Response(
+              JSON.stringify(
+                createValidExplainPayload({
+                  summary: `New session winner ${label}`,
+                }),
+              ),
+              {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              },
+            ),
+          );
+          await newFetchDeferred.promise;
+        });
+
+        expect(
+          await screen.findByText(`New session winner ${label}`),
+        ).toBeInTheDocument();
+        expect(
+          screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+        ).toBeEnabled();
+      },
+    );
+
+    it("handles delayed initial auth observer notification cleanly and supports React StrictMode setup/cleanup", async () => {
+      const user = userEvent.setup();
+
+      let delayedObserver = null;
+      const delayedUnsub = vi.fn();
+      mockOnAuthStateChanged.mockImplementationOnce((_authObj, cb) => {
+        delayedObserver = cb;
+        return delayedUnsub;
+      });
+      const initialUser = createSyntheticUser({ uid: "uid-ce-delayed-init" });
+      auth.currentUser = initialUser;
+      const firstMount = renderCodeExplain();
+
+      const fetchDeferred = createDeferred(
+        new Response(JSON.stringify(createValidExplainPayload()), {
+          status: 200,
+        }),
+      );
+      enqueueDeferredFetch(fetchDeferred);
+      await fillAndSubmitCode(user, "const beforeInitialObserver = true;");
+      const [, reqOpts] = fetchMock.mock.calls[0];
+
+      act(() => {
+        delayedObserver(initialUser);
+      });
+      expect(reqOpts.signal.aborted).toBe(false);
+
+      await act(async () => {
+        fetchDeferred.resolve(
+          new Response(
+            JSON.stringify(
+              createValidExplainPayload({ summary: "Delayed observer safe." }),
+            ),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        );
+        await fetchDeferred.promise;
+      });
+      expect(
+        await screen.findByText("Delayed observer safe."),
+      ).toBeInTheDocument();
+      firstMount.unmount();
+      expect(delayedUnsub).toHaveBeenCalledTimes(1);
+
+      const strictUnsubSpies = [];
+      mockOnAuthStateChanged.mockImplementation((_authObj, cb) => {
+        const unsub = vi.fn();
+        strictUnsubSpies.push(unsub);
+        cb(initialUser);
+        return unsub;
+      });
+
+      const strictMount = render(
+        <StrictMode>
+          <CodeExplainHarness />
+        </StrictMode>,
+      );
+
+      enqueueJsonResponse(
+        createValidExplainPayload({ summary: "StrictMode explain works." }),
+      );
+      await fillAndSubmitCode(user, "const strictMode = 1;");
+      expect(
+        await screen.findByText("StrictMode explain works."),
+      ).toBeInTheDocument();
+
+      strictMount.unmount();
+      expect(strictUnsubSpies.length).toBeGreaterThanOrEqual(2);
+      strictUnsubSpies.forEach((spy) => expect(spy).toHaveBeenCalledTimes(1));
+    });
   });
 
   // CE-22

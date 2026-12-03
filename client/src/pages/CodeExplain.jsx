@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../firebase";
 import NavLogo from "../components/NavLogo";
@@ -8,6 +8,17 @@ import { useNavigate } from "react-router-dom";
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oom6.onrender.com";
 
 class SafeToolError extends Error {}
+
+const getAuthIdentity = (user) => {
+  if (!user) return null;
+  if (typeof user.uid === "string" && user.uid.length > 0) {
+    return `uid:${user.uid}`;
+  }
+  if (typeof user.email === "string" && user.email.trim().length > 0) {
+    return `email:${user.email.trim()}`;
+  }
+  return "user:anonymous";
+};
 
 const CodeExplain = () => {
   const [user, setUser] = useState(null);
@@ -19,11 +30,55 @@ const CodeExplain = () => {
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
   const [activeTab, setActiveTab] = useState("overview");
-  const submittingRef = useRef(false);
+  const isMountedRef = useRef(false);
+  const activeRequestRef = useRef(null);
+  const requestCounterRef = useRef(0);
+  const authSessionRef = useRef(1);
+  const authIdentityRef = useRef(undefined);
+
+  useLayoutEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const active = activeRequestRef.current;
+      if (active) {
+        activeRequestRef.current = null;
+        active.controller.abort();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     document.title = "StackPilot - Code Explain";
-    const unsub = onAuthStateChanged(auth, setUser);
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      const nextIdentity = getAuthIdentity(nextUser);
+      const resetForSessionChange = () => {
+        authSessionRef.current += 1;
+        const active = activeRequestRef.current;
+        if (active) {
+          activeRequestRef.current = null;
+          active.controller.abort();
+        }
+        setLoading(false);
+        setResult(null);
+        setError(null);
+        setActiveTab("overview");
+      };
+
+      if (authIdentityRef.current === undefined) {
+        authIdentityRef.current = nextIdentity;
+        if (
+          activeRequestRef.current &&
+          activeRequestRef.current.authIdentity !== nextIdentity
+        ) {
+          resetForSessionChange();
+        }
+      } else if (authIdentityRef.current !== nextIdentity) {
+        authIdentityRef.current = nextIdentity;
+        resetForSessionChange();
+      }
+      setUser(nextUser);
+    });
     return () => unsub();
   }, []);
 
@@ -39,9 +94,25 @@ const CodeExplain = () => {
   const handleAnalyze = async (e) => {
     e?.preventDefault();
     if (!code || !code.trim()) return;
-    if (submittingRef.current) return;
+    if (activeRequestRef.current !== null) return;
 
-    submittingRef.current = true;
+    const requestId = ++requestCounterRef.current;
+    const sessionId = authSessionRef.current;
+    const authIdentity = getAuthIdentity(auth.currentUser);
+    const controller = new AbortController();
+
+    const isRequestCurrent = () =>
+      isMountedRef.current &&
+      activeRequestRef.current?.requestId === requestId &&
+      authSessionRef.current === sessionId &&
+      !controller.signal.aborted;
+
+    activeRequestRef.current = {
+      requestId,
+      sessionId,
+      authIdentity,
+      controller,
+    };
     setLoading(true);
     setError(null);
     setResult(null);
@@ -55,8 +126,11 @@ const CodeExplain = () => {
       try {
         idToken = await auth.currentUser.getIdToken();
       } catch {
+        if (!isRequestCurrent()) return;
         throw new SafeToolError("Unable to verify your session. Please sign in again.");
       }
+
+      if (!isRequestCurrent()) return;
 
       if (typeof idToken !== "string" || !idToken.trim()) {
         throw new SafeToolError("Authentication required. Please sign in again.");
@@ -72,11 +146,15 @@ const CodeExplain = () => {
             language: language || "Auto-detect",
             id_token: idToken,
           }),
+          signal: controller.signal,
         },
       );
 
+      if (!isRequestCurrent()) return;
+
       if (!response.ok) {
         const errData = await response.json().catch(() => null);
+        if (!isRequestCurrent()) return;
         if (response.status === 401) {
           const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
           const ALLOWED_AUTH_MESSAGES = [
@@ -117,6 +195,7 @@ const CodeExplain = () => {
       }
 
       const data = await response.json().catch(() => null);
+      if (!isRequestCurrent()) return;
 
       if (!data || typeof data !== "object" || Array.isArray(data)) {
         throw new SafeToolError("Backend connection failed.");
@@ -162,14 +241,19 @@ const CodeExplain = () => {
       setResult(data);
       setActiveTab("overview");
     } catch (err) {
+      if (!isRequestCurrent()) return;
       setError(
         err instanceof SafeToolError
           ? err.message
           : "Backend connection failed.",
       );
     } finally {
-      submittingRef.current = false;
-      setLoading(false);
+      if (activeRequestRef.current?.requestId === requestId) {
+        activeRequestRef.current = null;
+        if (isMountedRef.current) {
+          setLoading(false);
+        }
+      }
     }
   };
 
