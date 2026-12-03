@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   MemoryRouter,
@@ -1155,7 +1155,9 @@ describe("CustomUserMenu", () => {
 
       await user.click(bobEnabledBtn);
       expect(mockSignOut).toHaveBeenCalledTimes(2);
-      expect(screen.getByTestId("current-path").textContent).toBe("/");
+      await waitFor(() => {
+        expect(screen.getByTestId("current-path").textContent).toBe("/");
+      });
     } finally {
       if (!settledA) {
         await act(async () => {
@@ -1218,7 +1220,9 @@ describe("CustomUserMenu", () => {
       expect(enabledBtn).not.toBeDisabled();
       await user.click(enabledBtn);
       expect(mockSignOut).toHaveBeenCalledTimes(2);
-      expect(screen.getByTestId("current-path").textContent).toBe("/");
+      await waitFor(() => {
+        expect(screen.getByTestId("current-path").textContent).toBe("/");
+      });
     } finally {
       if (!settled) {
         await act(async () => {
