@@ -1,7 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import {
+  MemoryRouter,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+} from "react-router-dom";
 
 const { mockSignOut } = vi.hoisted(() => ({
   mockSignOut: vi.fn(),
@@ -489,8 +495,12 @@ describe("CustomUserMenu", () => {
   it("calls signOut with auth and navigates to '/' only after signOut resolves", async () => {
     const user = userEvent.setup();
     let resolveSignOut;
+    let settled = false;
     const deferredSignOut = new Promise((resolve) => {
-      resolveSignOut = resolve;
+      resolveSignOut = () => {
+        settled = true;
+        resolve();
+      };
     });
     mockSignOut.mockImplementationOnce(() => deferredSignOut);
 
@@ -501,24 +511,33 @@ describe("CustomUserMenu", () => {
       photoURL: null,
     });
 
-    expect(screen.getByTestId("current-path").textContent).toBe("/ai");
-    expect(screen.getByText("Dashboard Destination")).toBeInTheDocument();
+    try {
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+      expect(screen.getByText("Dashboard Destination")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Jane" }));
-    await user.click(screen.getByRole("button", { name: "Sign out" }));
+      await user.click(screen.getByRole("button", { name: "Jane" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
 
-    expect(mockSignOut).toHaveBeenCalledTimes(1);
-    expect(mockSignOut).toHaveBeenCalledWith(auth);
-    expect(screen.getByTestId("current-path").textContent).toBe("/ai");
-    expect(screen.queryByText("Home Destination")).not.toBeInTheDocument();
+      expect(mockSignOut).toHaveBeenCalledTimes(1);
+      expect(mockSignOut).toHaveBeenCalledWith(auth);
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+      expect(screen.queryByText("Home Destination")).not.toBeInTheDocument();
 
-    await act(async () => {
-      resolveSignOut();
-      await deferredSignOut;
-    });
+      await act(async () => {
+        resolveSignOut();
+        await deferredSignOut;
+      });
 
-    expect(screen.getByTestId("current-path").textContent).toBe("/");
-    expect(screen.getByText("Home Destination")).toBeInTheDocument();
+      expect(screen.getByTestId("current-path").textContent).toBe("/");
+      expect(screen.getByText("Home Destination")).toBeInTheDocument();
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          resolveSignOut?.();
+          await deferredSignOut;
+        });
+      }
+    }
   });
 
   // CM-13
@@ -526,6 +545,7 @@ describe("CustomUserMenu", () => {
     const user = userEvent.setup();
     const addSpy = vi.spyOn(document, "addEventListener");
     const removeSpy = vi.spyOn(document, "removeEventListener");
+    addSpy.mockClear();
 
     const { unmount } = renderMenu({
       uid: "u1",
@@ -537,18 +557,969 @@ describe("CustomUserMenu", () => {
     const mousedownCalls = addSpy.mock.calls.filter(
       ([eventName]) => eventName === "mousedown",
     );
-    expect(mousedownCalls.length).toBeGreaterThanOrEqual(1);
-    const registeredHandlers = mousedownCalls.map(([, handler]) => handler);
+    expect(mousedownCalls).toHaveLength(1);
+    const registeredHandler = mousedownCalls[0][1];
 
     await user.click(screen.getByRole("button", { name: "Jane" }));
     expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
 
     unmount();
 
-    for (const handler of registeredHandlers) {
-      expect(removeSpy).toHaveBeenCalledWith("mousedown", handler);
-    }
-
+    expect(removeSpy).toHaveBeenCalledWith("mousedown", registeredHandler);
     expect(() => fireEvent.mouseDown(document.body)).not.toThrow();
   });
+
+  // CM-12A & CM-12B
+  it("keeps current route, shows generic role='alert', and hides raw Firebase error details on rejection", async () => {
+    const user = userEvent.setup();
+    const rawFirebaseError = new Error(
+      "Firebase: Error (auth/network-request-failed).",
+    );
+    rawFirebaseError.code = "auth/network-request-failed";
+    mockSignOut.mockRejectedValueOnce(rawFirebaseError);
+
+    renderMenu({
+      uid: "u1",
+      displayName: "Jane Doe",
+      email: "jane@example.test",
+      photoURL: null,
+    });
+
+    await user.click(screen.getByRole("button", { name: "Jane" }));
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+    expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Unable to sign out. Please try again.",
+    );
+    expect(document.body.textContent).not.toContain("auth/network-request-failed");
+    expect(document.body.textContent).not.toContain("Firebase:");
+    expect(screen.getByRole("button", { name: "Sign out" })).not.toBeDisabled();
+  });
+
+  // CM-12C
+  it.each([
+    { label: "a string", rejection: "unexpected-network-failure" },
+    { label: "null", rejection: null },
+  ])("handles non-Error rejection value ($label) safely", async ({ rejection }) => {
+    const user = userEvent.setup();
+    mockSignOut.mockRejectedValueOnce(rejection);
+
+    renderMenu({
+      uid: "u1",
+      displayName: "Jane Doe",
+      email: "jane@example.test",
+      photoURL: null,
+    });
+
+    await user.click(screen.getByRole("button", { name: "Jane" }));
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+    expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Unable to sign out. Please try again.",
+    );
+    expect(screen.getByRole("button", { name: "Sign out" })).not.toBeDisabled();
+  });
+
+  // CM-12D (synchronous pre-commit guard + committed disabled button)
+  it("prevents duplicate signOut invocations via synchronous guard and disabled pending button", async () => {
+    const user = userEvent.setup();
+    let resolveSignOut;
+    let settled = false;
+    const deferredSignOut = new Promise((resolve) => {
+      resolveSignOut = () => {
+        settled = true;
+        resolve();
+      };
+    });
+    mockSignOut.mockImplementationOnce(() => deferredSignOut);
+
+    renderMenu({
+      uid: "u1",
+      displayName: "Jane Doe",
+      email: "jane@example.test",
+      photoURL: null,
+    });
+
+    try {
+      await user.click(screen.getByRole("button", { name: "Jane" }));
+      const signOutBtn = screen.getByRole("button", { name: "Sign out" });
+
+      // Trigger two synchronous clicks before React commits disabled={true}
+      act(() => {
+        signOutBtn.click();
+        signOutBtn.click();
+      });
+
+      expect(mockSignOut).toHaveBeenCalledTimes(1);
+      const pendingBtn = screen.getByRole("button", { name: "Signing out..." });
+      expect(pendingBtn).toBeDisabled();
+
+      await user.click(pendingBtn);
+      expect(mockSignOut).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        resolveSignOut();
+        await deferredSignOut;
+      });
+      expect(screen.getByTestId("current-path").textContent).toBe("/");
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          resolveSignOut?.();
+          await deferredSignOut;
+        });
+      }
+    }
+  });
+
+  // CM-12E
+  it("clears previous error on retry and navigates to '/' after retry succeeds", async () => {
+    const user = userEvent.setup();
+    let resolveRetry;
+    let settled = false;
+    const deferredRetry = new Promise((resolve) => {
+      resolveRetry = () => {
+        settled = true;
+        resolve();
+      };
+    });
+
+    mockSignOut
+      .mockRejectedValueOnce(new Error("temporary outage"))
+      .mockImplementationOnce(() => deferredRetry);
+
+    renderMenu({
+      uid: "u1",
+      displayName: "Jane Doe",
+      email: "jane@example.test",
+      photoURL: null,
+    });
+
+    try {
+      await user.click(screen.getByRole("button", { name: "Jane" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Unable to sign out. Please try again.",
+      );
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      expect(mockSignOut).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Signing out..." })).toBeDisabled();
+
+      await act(async () => {
+        resolveRetry();
+        await deferredRetry;
+      });
+
+      expect(screen.getByTestId("current-path").textContent).toBe("/");
+      expect(screen.getByText("Home Destination")).toBeInTheDocument();
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          resolveRetry?.();
+          await deferredRetry;
+        });
+      }
+    }
+  });
+
+  // CM-12F
+  it("preserves pending disabled state when closing and reopening dropdown", async () => {
+    const user = userEvent.setup();
+    let resolveSignOut;
+    let settled = false;
+    const deferredSignOut = new Promise((resolve) => {
+      resolveSignOut = () => {
+        settled = true;
+        resolve();
+      };
+    });
+    mockSignOut.mockImplementationOnce(() => deferredSignOut);
+
+    renderMenu({
+      uid: "u1",
+      displayName: "Jane Doe",
+      email: "jane@example.test",
+      photoURL: null,
+    });
+
+    try {
+      const trigger = screen.getByRole("button", { name: "Jane" });
+      await user.click(trigger);
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      expect(screen.getByRole("button", { name: "Signing out..." })).toBeDisabled();
+
+      // Close via outside mousedown, then reopen
+      fireEvent.mouseDown(screen.getByTestId("outside-area"));
+      expect(screen.queryByRole("button", { name: /signing out/i })).not.toBeInTheDocument();
+
+      await user.click(trigger);
+      expect(screen.getByRole("button", { name: "Signing out..." })).toBeDisabled();
+
+      await act(async () => {
+        resolveSignOut();
+        await deferredSignOut;
+      });
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          resolveSignOut?.();
+          await deferredSignOut;
+        });
+      }
+    }
+  });
+
+  // CM-12G
+  it("retains sign-out error when failure occurs while closed without reopening automatically", async () => {
+    const user = userEvent.setup();
+    let rejectSignOut;
+    let settled = false;
+    const deferredSignOut = new Promise((_, reject) => {
+      rejectSignOut = (err) => {
+        settled = true;
+        reject(err);
+      };
+    });
+    mockSignOut.mockImplementationOnce(() => deferredSignOut);
+
+    renderMenu({
+      uid: "u1",
+      displayName: "Jane Doe",
+      email: "jane@example.test",
+      photoURL: null,
+    });
+
+    try {
+      const trigger = screen.getByRole("button", { name: "Jane" });
+      await user.click(trigger);
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      // Close dropdown while signOut is pending
+      fireEvent.mouseDown(screen.getByTestId("outside-area"));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      await act(async () => {
+        rejectSignOut(new Error("failed while closed"));
+        try {
+          await deferredSignOut;
+        } catch {
+          // Handled inside component
+        }
+      });
+
+      // Dropdown remains closed automatically
+      expect(screen.queryByRole("button", { name: /sign out/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      // Reopening shows retained error and enabled retry button
+      await user.click(trigger);
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Unable to sign out. Please try again.",
+      );
+      expect(screen.getByRole("button", { name: "Sign out" })).not.toBeDisabled();
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          rejectSignOut?.(new Error("cleanup"));
+          try {
+            await deferredSignOut;
+          } catch {
+            // Cleanup
+          }
+        });
+      }
+    }
+  });
+
+  // CM-12H
+  it("preserves pending sign-out ownership across same-user rerenders and photoURL changes", async () => {
+    const user = userEvent.setup();
+    let resolveSignOut;
+    let settled = false;
+    const deferredSignOut = new Promise((resolve) => {
+      resolveSignOut = () => {
+        settled = true;
+        resolve();
+      };
+    });
+    mockSignOut.mockImplementationOnce(() => deferredSignOut);
+
+    const { rerenderUser } = renderMenu({
+      uid: "u1",
+      displayName: "Jane Doe",
+      email: "jane@example.test",
+      photoURL: "https://cdn.example.test/p1.jpg",
+    });
+
+    try {
+      await user.click(screen.getByRole("button", { name: /jane/i }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+      expect(screen.getByRole("button", { name: "Signing out..." })).toBeDisabled();
+
+      rerenderUser({
+        uid: "u1",
+        displayName: "Jane Doe",
+        email: "jane@example.test",
+        photoURL: "https://cdn.example.test/p2.jpg",
+      });
+
+      expect(screen.getByRole("button", { name: "Signing out..." })).toBeDisabled();
+
+      await act(async () => {
+        resolveSignOut();
+        await deferredSignOut;
+      });
+
+      expect(screen.getByTestId("current-path").textContent).toBe("/");
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          resolveSignOut?.();
+          await deferredSignOut;
+        });
+      }
+    }
+  });
+
+  // CM-12I
+  it("navigates to '/' when normal user -> null occurs before signOut resolves while mounted", async () => {
+    const user = userEvent.setup();
+    let resolveSignOut;
+    let settled = false;
+    const deferredSignOut = new Promise((resolve) => {
+      resolveSignOut = () => {
+        settled = true;
+        resolve();
+      };
+    });
+    mockSignOut.mockImplementationOnce(() => deferredSignOut);
+
+    const { rerenderUser } = renderMenu({
+      uid: "uA",
+      displayName: "Alice Alpha",
+      email: "alice@example.test",
+      photoURL: null,
+    });
+
+    try {
+      await user.click(screen.getByRole("button", { name: "Alice" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      rerenderUser(null);
+      expect(screen.queryByRole("button")).not.toBeInTheDocument();
+
+      await act(async () => {
+        resolveSignOut();
+        await deferredSignOut;
+      });
+
+      expect(screen.getByTestId("current-path").textContent).toBe("/");
+      expect(screen.getByText("Home Destination")).toBeInTheDocument();
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          resolveSignOut?.();
+          await deferredSignOut;
+        });
+      }
+    }
+  });
+
+  // Simulated route-guard interaction (test harness simulation, not App.jsx production Firebase)
+  it("does not override a simulated route-guard redirect to /sign-in after CustomUserMenu unmounts", async () => {
+    const user = userEvent.setup();
+    let resolveSignOut;
+    let settled = false;
+    const deferredSignOut = new Promise((resolve) => {
+      resolveSignOut = () => {
+        settled = true;
+        resolve();
+      };
+    });
+    mockSignOut.mockImplementationOnce(() => deferredSignOut);
+
+    function SimulatedProtectedRoute({ currentUser, children }) {
+      const location = useLocation();
+      if (!currentUser) {
+        return <Navigate to="/sign-in" state={{ from: location }} replace />;
+      }
+      return children;
+    }
+
+    function SimulatedProtectedHarness({ currentUser }) {
+      return (
+        <MemoryRouter initialEntries={["/ai"]}>
+          <LocationDisplay />
+          <Routes>
+            <Route path="/" element={<div>Home Destination</div>} />
+            <Route path="/sign-in" element={<div>Simulated SignIn Page</div>} />
+            <Route
+              path="/ai"
+              element={
+                <SimulatedProtectedRoute currentUser={currentUser}>
+                  <CustomUserMenu user={currentUser} />
+                </SimulatedProtectedRoute>
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      );
+    }
+
+    const userA = {
+      uid: "uA",
+      displayName: "Alice Alpha",
+      email: "alice@example.test",
+      photoURL: null,
+    };
+    const { rerender } = render(<SimulatedProtectedHarness currentUser={userA} />);
+
+    try {
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+
+      await user.click(screen.getByRole("button", { name: "Alice" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      rerender(<SimulatedProtectedHarness currentUser={null} />);
+      expect(screen.queryByRole("button")).not.toBeInTheDocument();
+      expect(screen.getByTestId("current-path").textContent).toBe("/sign-in");
+      expect(screen.getByText("Simulated SignIn Page")).toBeInTheDocument();
+
+      await act(async () => {
+        resolveSignOut();
+        await deferredSignOut;
+      });
+
+      expect(screen.getByTestId("current-path").textContent).toBe("/sign-in");
+      expect(screen.queryByText("Home Destination")).not.toBeInTheDocument();
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          resolveSignOut?.();
+          await deferredSignOut;
+        });
+      }
+    }
+  });
+
+  // CM-12J + Step 13D (Account A -> B while pending; pending UI, duplicate guard, and release)
+  it("ignores stale User A resolution for User B, keeps pending UI while locked, and releases guard once settled", async () => {
+    const user = userEvent.setup();
+    let resolveA;
+    let settledA = false;
+    const deferredA = new Promise((resolve) => {
+      resolveA = () => {
+        settledA = true;
+        resolve();
+      };
+    });
+    let resolveB;
+    let settledB = false;
+    const deferredB = new Promise((resolve) => {
+      resolveB = () => {
+        settledB = true;
+        resolve();
+      };
+    });
+
+    mockSignOut
+      .mockImplementationOnce(() => deferredA)
+      .mockImplementationOnce(() => deferredB);
+
+    const { rerenderUser } = renderMenu({
+      uid: "uA",
+      displayName: "Alice Alpha",
+      email: "alice@example.test",
+      photoURL: null,
+    });
+
+    try {
+      await user.click(screen.getByRole("button", { name: "Alice" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      // Switch to User B while User A's signOut is still in flight
+      rerenderUser({
+        uid: "uB",
+        displayName: "Bob Beta",
+        email: "bob@example.test",
+        photoURL: null,
+      });
+
+      // Dropdown resets closed for User B
+      expect(screen.queryByRole("button", { name: /sign/i })).not.toBeInTheDocument();
+
+      // Reopening User B's dropdown reflects the active in-flight lock
+      await user.click(screen.getByRole("button", { name: "Bob" }));
+      const bobPendingBtn = screen.getByRole("button", { name: "Signing out..." });
+      expect(bobPendingBtn).toBeDisabled();
+
+      await user.click(bobPendingBtn);
+      expect(mockSignOut).toHaveBeenCalledTimes(1);
+
+      // Old User A promise resolves -> must NOT navigate User B, and clears pending lock
+      await act(async () => {
+        resolveA();
+        await deferredA;
+      });
+
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+      expect(screen.getByText("Bob")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      const bobEnabledBtn = screen.getByRole("button", { name: "Sign out" });
+      expect(bobEnabledBtn).not.toBeDisabled();
+
+      // Now guard is released -> User B can initiate sign-out cleanly
+      await user.click(bobEnabledBtn);
+      expect(mockSignOut).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: "Signing out..." })).toBeDisabled();
+
+      await act(async () => {
+        resolveB();
+        await deferredB;
+      });
+      expect(screen.getByTestId("current-path").textContent).toBe("/");
+    } finally {
+      if (!settledA) {
+        await act(async () => {
+          resolveA?.();
+          await deferredA;
+        });
+      }
+      if (!settledB) {
+        await act(async () => {
+          resolveB?.();
+          await deferredB;
+        });
+      }
+    }
+  });
+
+  // CM-12J (stale rejection for User B)
+  it("ignores stale User A rejection when User B is authenticated and clears pending lock for User B", async () => {
+    const user = userEvent.setup();
+    let rejectA;
+    let settledA = false;
+    const deferredA = new Promise((_, reject) => {
+      rejectA = (err) => {
+        settledA = true;
+        reject(err);
+      };
+    });
+    mockSignOut
+      .mockImplementationOnce(() => deferredA)
+      .mockResolvedValueOnce(undefined);
+
+    const { rerenderUser } = renderMenu({
+      uid: "uA",
+      displayName: "Alice Alpha",
+      email: "alice@example.test",
+      photoURL: null,
+    });
+
+    try {
+      await user.click(screen.getByRole("button", { name: "Alice" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      rerenderUser({
+        uid: "uB",
+        displayName: "Bob Beta",
+        email: "bob@example.test",
+        photoURL: null,
+      });
+
+      await user.click(screen.getByRole("button", { name: "Bob" }));
+      expect(screen.getByRole("button", { name: "Signing out..." })).toBeDisabled();
+
+      await act(async () => {
+        rejectA(new Error("old user A failure"));
+        try {
+          await deferredA;
+        } catch {
+          // Handled inside component
+        }
+      });
+
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+      const bobEnabledBtn = screen.getByRole("button", { name: "Sign out" });
+      expect(bobEnabledBtn).not.toBeDisabled();
+
+      await user.click(bobEnabledBtn);
+      expect(mockSignOut).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("current-path").textContent).toBe("/");
+    } finally {
+      if (!settledA) {
+        await act(async () => {
+          rejectA?.(new Error("cleanup"));
+          try {
+            await deferredA;
+          } catch {
+            // Cleanup
+          }
+        });
+      }
+    }
+  });
+
+  // Step 13A: A -> null -> A (stale resolution)
+  it("ignores stale A completion across A -> null -> A reauthentication and preserves pending UI until settled", async () => {
+    const user = userEvent.setup();
+    let resolveA;
+    let settled = false;
+    const deferredA = new Promise((resolve) => {
+      resolveA = () => {
+        settled = true;
+        resolve();
+      };
+    });
+    mockSignOut
+      .mockImplementationOnce(() => deferredA)
+      .mockResolvedValueOnce(undefined);
+
+    const userA = {
+      uid: "uA",
+      displayName: "Alice Alpha",
+      email: "alice@example.test",
+      photoURL: null,
+    };
+    const { rerenderUser } = renderMenu(userA);
+
+    try {
+      await user.click(screen.getByRole("button", { name: "Alice" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      rerenderUser(null);
+      rerenderUser(userA);
+
+      await user.click(screen.getByRole("button", { name: "Alice" }));
+      expect(screen.getByRole("button", { name: "Signing out..." })).toBeDisabled();
+      expect(mockSignOut).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        resolveA();
+        await deferredA;
+      });
+
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+      expect(screen.getByText("Alice")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      // Guard released -> new session A can sign out cleanly
+      const enabledBtn = screen.getByRole("button", { name: "Sign out" });
+      expect(enabledBtn).not.toBeDisabled();
+      await user.click(enabledBtn);
+      expect(mockSignOut).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("current-path").textContent).toBe("/");
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          resolveA?.();
+          await deferredA;
+        });
+      }
+    }
+  });
+
+  // Step 13B: A -> null -> A (stale rejection)
+  it("ignores stale A rejection across A -> null -> A reauthentication and clears pending UI on settlement", async () => {
+    const user = userEvent.setup();
+    let rejectA;
+    let settled = false;
+    const deferredA = new Promise((_, reject) => {
+      rejectA = (err) => {
+        settled = true;
+        reject(err);
+      };
+    });
+    mockSignOut.mockImplementationOnce(() => deferredA);
+
+    const userA = {
+      uid: "uA",
+      displayName: "Alice Alpha",
+      email: "alice@example.test",
+      photoURL: null,
+    };
+    const { rerenderUser } = renderMenu(userA);
+
+    try {
+      await user.click(screen.getByRole("button", { name: "Alice" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      rerenderUser(null);
+      rerenderUser(userA);
+
+      await user.click(screen.getByRole("button", { name: "Alice" }));
+      expect(screen.getByRole("button", { name: "Signing out..." })).toBeDisabled();
+
+      await act(async () => {
+        rejectA(new Error("stale reauth failure"));
+        try {
+          await deferredA;
+        } catch {
+          // Handled inside component
+        }
+      });
+
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+      expect(screen.getByRole("button", { name: "Sign out" })).not.toBeDisabled();
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          rejectA?.(new Error("cleanup"));
+          try {
+            await deferredA;
+          } catch {
+            // Cleanup
+          }
+        });
+      }
+    }
+  });
+
+  // Step 13C: A -> B -> A
+  it("does not let an old A operation regain ownership across A -> B -> A and preserves pending UI until settled", async () => {
+    const user = userEvent.setup();
+    let resolveA;
+    let settled = false;
+    const deferredA = new Promise((resolve) => {
+      resolveA = () => {
+        settled = true;
+        resolve();
+      };
+    });
+    mockSignOut.mockImplementationOnce(() => deferredA);
+
+    const userA = {
+      uid: "uA",
+      displayName: "Alice Alpha",
+      email: "alice@example.test",
+      photoURL: null,
+    };
+    const userB = {
+      uid: "uB",
+      displayName: "Bob Beta",
+      email: "bob@example.test",
+      photoURL: null,
+    };
+
+    const { rerenderUser } = renderMenu(userA);
+
+    try {
+      await user.click(screen.getByRole("button", { name: "Alice" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+      rerenderUser(userB);
+      rerenderUser(userA);
+
+      await user.click(screen.getByRole("button", { name: "Alice" }));
+      expect(screen.getByRole("button", { name: "Signing out..." })).toBeDisabled();
+
+      await act(async () => {
+        resolveA();
+        await deferredA;
+      });
+
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+      expect(screen.getByText("Alice")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Sign out" })).not.toBeDisabled();
+    } finally {
+      if (!settled) {
+        await act(async () => {
+          resolveA?.();
+          await deferredA;
+        });
+      }
+    }
+  });
+
+  // CM-12K (unmount while pending: resolve and reject with observable route assertion)
+  it("ignores pending signOut resolution and rejection after component unmount", async () => {
+    const user = userEvent.setup();
+    function UnmountHarness({ showMenu, menuUser }) {
+      return (
+        <MemoryRouter initialEntries={["/ai"]}>
+          {showMenu && <CustomUserMenu user={menuUser} />}
+          <LocationDisplay />
+          <Routes>
+            <Route path="/" element={<div>Home Destination</div>} />
+            <Route path="/ai" element={<div>Dashboard Destination</div>} />
+          </Routes>
+        </MemoryRouter>
+      );
+    }
+
+    let resolveOp;
+    let settled1 = false;
+    const deferredResolve = new Promise((resolve) => {
+      resolveOp = () => {
+        settled1 = true;
+        resolve();
+      };
+    });
+    mockSignOut.mockImplementationOnce(() => deferredResolve);
+
+    const user1 = {
+      uid: "u1",
+      displayName: "Jane Doe",
+      email: "jane@example.test",
+      photoURL: null,
+    };
+    const first = render(<UnmountHarness showMenu menuUser={user1} />);
+
+    try {
+      await user.click(screen.getByRole("button", { name: "Jane" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+      first.rerender(<UnmountHarness showMenu={false} menuUser={user1} />);
+      expect(screen.queryByRole("button")).not.toBeInTheDocument();
+
+      await act(async () => {
+        resolveOp();
+        await deferredResolve;
+      });
+
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+      expect(screen.queryByText("Home Destination")).not.toBeInTheDocument();
+    } finally {
+      first.unmount();
+      if (!settled1) {
+        await act(async () => {
+          resolveOp?.();
+          await deferredResolve;
+        });
+      }
+    }
+
+    let rejectOp;
+    let settled2 = false;
+    const deferredReject = new Promise((_, reject) => {
+      rejectOp = (err) => {
+        settled2 = true;
+        reject(err);
+      };
+    });
+    mockSignOut.mockImplementationOnce(() => deferredReject);
+
+    const user2 = {
+      uid: "u2",
+      displayName: "John Doe",
+      email: "john@example.test",
+      photoURL: null,
+    };
+    const second = render(<UnmountHarness showMenu menuUser={user2} />);
+
+    try {
+      await user.click(screen.getByRole("button", { name: "John" }));
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+      second.rerender(<UnmountHarness showMenu={false} menuUser={user2} />);
+      expect(screen.queryByRole("button")).not.toBeInTheDocument();
+
+      await act(async () => {
+        rejectOp(new Error("unmounted failure"));
+        try {
+          await deferredReject;
+        } catch {
+          // Handled inside component
+        }
+      });
+
+      expect(screen.getByTestId("current-path").textContent).toBe("/ai");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    } finally {
+      second.unmount();
+      if (!settled2) {
+        await act(async () => {
+          rejectOp?.(new Error("cleanup"));
+          try {
+            await deferredReject;
+          } catch {
+            // Cleanup
+          }
+        });
+      }
+    }
+  });
+
+  // Step 14: Dropdown lifecycle & error clearing across transitions
+  it("resets open dropdown and error across account/null transitions while preserving same-account state", async () => {
+    const user = userEvent.setup();
+    mockSignOut.mockRejectedValueOnce(new Error("boom"));
+
+    const userA = {
+      uid: "uA",
+      displayName: "Alice Alpha",
+      email: "alice@example.test",
+      photoURL: "https://cdn.example.test/a1.jpg",
+    };
+    const userB = {
+      uid: "uB",
+      displayName: "Bob Beta",
+      email: "bob@example.test",
+      photoURL: "https://cdn.example.test/b1.jpg",
+    };
+
+    const { rerenderUser } = renderMenu(userA);
+    await user.click(screen.getByRole("button", { name: /alice/i }));
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    // Same-account new object & photoURL update preserve open dropdown and error
+    rerenderUser({
+      ...userA,
+      photoURL: "https://cdn.example.test/a2.jpg",
+    });
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    // A -> B closes dropdown & clears error
+    rerenderUser(userB);
+    expect(screen.queryByRole("button", { name: "Sign out" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /bob/i }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // B -> null -> B remains closed
+    rerenderUser(null);
+    rerenderUser(userB);
+    expect(screen.queryByRole("button", { name: "Sign out" })).not.toBeInTheDocument();
+
+    // A -> null -> A remains closed
+    rerenderUser(userA);
+    await user.click(screen.getByRole("button", { name: /alice/i }));
+    rerenderUser(null);
+    rerenderUser(userA);
+    expect(screen.queryByRole("button", { name: "Sign out" })).not.toBeInTheDocument();
+  });
+
+  // Step 14: Display-name whitespace extraction
+  it.each([
+    { label: "single word", displayName: "Alice", expectedTrigger: "Alice" },
+    { label: "leading and trailing spaces", displayName: "  Alice Smith  ", expectedTrigger: "Alice" },
+    { label: "multiple internal spaces", displayName: "Alice   Smith", expectedTrigger: "Alice" },
+    { label: "tab-separated words", displayName: "Alice\tSmith", expectedTrigger: "Alice" },
+    { label: "whitespace-only name", displayName: "   \t  ", expectedTrigger: "User" },
+    { label: "missing displayName", displayName: undefined, expectedTrigger: "User" },
+    { label: "supplementary Unicode name", displayName: "𝕁ohn 𝔻oe", expectedTrigger: "𝕁ohn" },
+  ])(
+    "extracts accessible trigger label safely for $label",
+    ({ displayName, expectedTrigger }) => {
+      renderMenu({
+        uid: "u1",
+        displayName,
+        email: "user@example.test",
+        photoURL: null,
+      });
+
+      const trigger = screen.getByRole("button", { name: expectedTrigger });
+      expect(trigger).toHaveTextContent(expectedTrigger);
+    },
+  );
 });
