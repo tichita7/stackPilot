@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../firebase";
 import NavLogo from "../components/NavLogo";
@@ -20,6 +20,7 @@ const DebugAssistant = () => {
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
   const [activeTab, setActiveTab] = useState("overview");
+  const submittingRef = useRef(false);
 
   const F = { fontFamily: "'DM Mono', monospace" };
   const BG = "#252523";
@@ -38,7 +39,9 @@ const DebugAssistant = () => {
   const handleAnalyze = async (e) => {
     e?.preventDefault();
     if (!errorLog || !errorLog.trim()) return;
+    if (submittingRef.current) return;
 
+    submittingRef.current = true;
     setLoading(true);
     setError(null);
     setResult(null);
@@ -170,6 +173,7 @@ const DebugAssistant = () => {
           : "Telemetry validation diagnostic failure.",
       );
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };

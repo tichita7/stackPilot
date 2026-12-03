@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../firebase";
 import NavLogo from "../components/NavLogo";
@@ -19,6 +19,7 @@ const CodeExplain = () => {
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
   const [activeTab, setActiveTab] = useState("overview");
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     document.title = "StackPilot - Code Explain";
@@ -38,7 +39,9 @@ const CodeExplain = () => {
   const handleAnalyze = async (e) => {
     e?.preventDefault();
     if (!code || !code.trim()) return;
+    if (submittingRef.current) return;
 
+    submittingRef.current = true;
     setLoading(true);
     setError(null);
     setResult(null);
@@ -165,6 +168,7 @@ const CodeExplain = () => {
           : "Backend connection failed.",
       );
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };

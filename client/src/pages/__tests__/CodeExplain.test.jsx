@@ -850,6 +850,412 @@ describe("CodeExplain", () => {
         screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
       ).toBeEnabled();
     });
+
+    it("blocks synchronous duplicate clicks and form submits before React commits disabled state", async () => {
+      const tokenDeferred = createDeferred("synthetic-token-ce-sync-dup");
+      const getIdToken = vi.fn(() => tokenDeferred.promise);
+      renderAuthenticatedCodeExplain({ getIdToken });
+
+      enqueueJsonResponse(
+        createValidExplainPayload({ summary: "Single sync explain result." }),
+      );
+
+      fireEvent.change(screen.getByPlaceholderText(CODE_PLACEHOLDER), {
+        target: { value: "const syncDup = true;" },
+      });
+
+      const submitBtn = screen.getByRole("button", { name: IDLE_SUBMIT_LABEL });
+      const form = submitBtn.closest("form");
+
+      act(() => {
+        submitBtn.click();
+        submitBtn.click();
+        fireEvent.submit(form);
+      });
+
+      expect(getIdToken).toHaveBeenCalledTimes(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("button", { name: LOADING_SUBMIT_LABEL }),
+      ).toBeDisabled();
+
+      await act(async () => {
+        tokenDeferred.resolve("synthetic-token-ce-sync-resolved");
+        await tokenDeferred.promise;
+      });
+
+      expect(
+        await screen.findByText("Single sync explain result."),
+      ).toBeInTheDocument();
+      expect(getIdToken).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+    });
+
+    it.each([
+      { phase: "token acquisition" },
+      { phase: "fetch" },
+      { phase: "response parsing" },
+    ])(
+      "rejects programmatic form resubmissions during pending $phase without clearing state or releasing lock",
+      async ({ phase }) => {
+        const user = userEvent.setup();
+        const tokenDeferred = createDeferred("synthetic-token-ce-phase");
+        const fetchDeferred = createDeferred(
+          new Response(JSON.stringify(createValidExplainPayload()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        const jsonDeferred = createDeferred(createValidExplainPayload());
+
+        const getIdToken = vi.fn(() =>
+          phase === "token acquisition"
+            ? tokenDeferred.promise
+            : Promise.resolve("synthetic-token-ce-phase-ok"),
+        );
+        renderAuthenticatedCodeExplain({ getIdToken });
+
+        if (phase === "token acquisition") {
+          enqueueJsonResponse(
+            createValidExplainPayload({
+              summary: "Settled after token phase.",
+            }),
+          );
+        } else if (phase === "fetch") {
+          enqueueDeferredFetch(fetchDeferred);
+        } else {
+          enqueueResponseDouble({
+            ok: true,
+            status: 200,
+            json: () => jsonDeferred.promise,
+          });
+        }
+
+        await fillAndSubmitCode(user, `const phase = "${phase}";`);
+
+        const loadingButton = screen.getByRole("button", {
+          name: LOADING_SUBMIT_LABEL,
+        });
+        const form = loadingButton.closest("form");
+        expect(loadingButton).toBeDisabled();
+        expect(getIdToken).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenCalledTimes(
+          phase === "token acquisition" ? 0 : 1,
+        );
+
+        await user.type(
+          screen.getByPlaceholderText(CODE_PLACEHOLDER),
+          " // dup",
+        );
+
+        act(() => {
+          fireEvent.submit(form);
+          fireEvent.submit(form);
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+
+        expect(getIdToken).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenCalledTimes(
+          phase === "token acquisition" ? 0 : 1,
+        );
+        expect(
+          screen.getByRole("button", { name: LOADING_SUBMIT_LABEL }),
+        ).toBeDisabled();
+        expect(screen.queryByText(/^Error:/)).not.toBeInTheDocument();
+
+        act(() => {
+          fireEvent.submit(form);
+        });
+        expect(getIdToken).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenCalledTimes(
+          phase === "token acquisition" ? 0 : 1,
+        );
+
+        if (phase === "token acquisition") {
+          await act(async () => {
+            tokenDeferred.resolve("synthetic-token-ce-phase-settled");
+            await tokenDeferred.promise;
+          });
+          expect(
+            await screen.findByText("Settled after token phase."),
+          ).toBeInTheDocument();
+        } else if (phase === "fetch") {
+          await act(async () => {
+            fetchDeferred.resolve(
+              new Response(
+                JSON.stringify(
+                  createValidExplainPayload({
+                    summary: "Settled after fetch phase.",
+                  }),
+                ),
+                {
+                  status: 200,
+                  headers: { "Content-Type": "application/json" },
+                },
+              ),
+            );
+            await fetchDeferred.promise;
+          });
+          expect(
+            await screen.findByText("Settled after fetch phase."),
+          ).toBeInTheDocument();
+        } else {
+          await act(async () => {
+            jsonDeferred.resolve(
+              createValidExplainPayload({
+                summary: "Settled after json phase.",
+              }),
+            );
+            await jsonDeferred.promise;
+          });
+          expect(
+            await screen.findByText("Settled after json phase."),
+          ).toBeInTheDocument();
+        }
+
+        expect(getIdToken).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(fetchMock.mock.calls[0][1].body).code).toBe(
+          `const phase = "${phase}";`,
+        );
+        expect(
+          screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+        ).toBeEnabled();
+      },
+    );
+
+    it("releases submission lock after successful completion and allows sequential resubmission", async () => {
+      const user = userEvent.setup();
+      renderAuthenticatedCodeExplain();
+
+      enqueueJsonResponse(
+        createValidExplainPayload({ summary: "First explain result." }),
+      );
+      enqueueJsonResponse(
+        createValidExplainPayload({ summary: "Second explain result." }),
+      );
+
+      await fillAndSubmitCode(user, "const first = 1;");
+      expect(
+        await screen.findByText("First explain result."),
+      ).toBeInTheDocument();
+
+      await fillAndSubmitCode(user, "const second = 2;");
+      expect(
+        await screen.findByText("Second explain result."),
+      ).toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(fetchMock.mock.calls[1][1].body).code).toBe(
+        "const second = 2;",
+      );
+    });
+
+    it.each([
+      { label: "missing currentUser", mode: "missing-user" },
+      { label: "getIdToken rejection", mode: "token-reject" },
+      { label: "non-string token", mode: "invalid-token" },
+      { label: "network fetch rejection", mode: "network-reject" },
+      { label: "HTTP 500 error", mode: "http-500" },
+      { label: "response.json parsing failure", mode: "parse-reject" },
+    ])(
+      "releases submission lock after $label and succeeds on manual retry",
+      async ({ mode }) => {
+        const user = userEvent.setup();
+        const tokenDeferred = createDeferred("cleanup-token-ce");
+        const fetchDeferred = createDeferred(
+          new Response(JSON.stringify(createValidExplainPayload()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        const jsonDeferred = createDeferred(createValidExplainPayload());
+
+        const getIdToken = vi.fn(() => {
+          if (mode === "token-reject") {
+            return tokenDeferred.promise;
+          }
+          if (mode === "invalid-token" && getIdToken.mock.calls.length === 1) {
+            return Promise.resolve({ token: "not-a-string" });
+          }
+          return Promise.resolve("synthetic-ce-retry-token");
+        });
+
+        const { syntheticUser } = renderAuthenticatedCodeExplain({
+          getIdToken,
+        });
+
+        if (mode === "missing-user") {
+          auth.currentUser = null;
+        } else if (
+          mode === "network-reject" ||
+          mode === "http-500"
+        ) {
+          enqueueDeferredFetch(fetchDeferred);
+        } else if (mode === "parse-reject") {
+          enqueueResponseDouble({
+            ok: true,
+            status: 200,
+            json: () => jsonDeferred.promise,
+          });
+        }
+
+        enqueueJsonResponse(
+          createValidExplainPayload({ summary: `Recovered after ${mode}.` }),
+        );
+
+        await fillAndSubmitCode(user, `const retry = "${mode}";`);
+
+        if (mode === "token-reject") {
+          const form = screen
+            .getByRole("button", { name: LOADING_SUBMIT_LABEL })
+            .closest("form");
+          act(() => {
+            fireEvent.submit(form);
+          });
+          expect(getIdToken).toHaveBeenCalledTimes(1);
+
+          await act(async () => {
+            tokenDeferred.reject(new Error("token verification down"));
+            try {
+              await tokenDeferred.promise;
+            } catch {
+              // Handled in component
+            }
+          });
+          expect(
+            await screen.findByText(
+              "Error: Unable to verify your session. Please sign in again.",
+            ),
+          ).toBeInTheDocument();
+        } else if (mode === "network-reject") {
+          const form = screen
+            .getByRole("button", { name: LOADING_SUBMIT_LABEL })
+            .closest("form");
+          act(() => {
+            fireEvent.submit(form);
+          });
+          expect(fetchMock).toHaveBeenCalledTimes(1);
+
+          await act(async () => {
+            fetchDeferred.reject(new TypeError("Failed to fetch"));
+            try {
+              await fetchDeferred.promise;
+            } catch {
+              // Handled in component
+            }
+          });
+          expect(
+            await screen.findByText("Error: Backend connection failed."),
+          ).toBeInTheDocument();
+        } else if (mode === "http-500") {
+          const form = screen
+            .getByRole("button", { name: LOADING_SUBMIT_LABEL })
+            .closest("form");
+          act(() => {
+            fireEvent.submit(form);
+          });
+          expect(fetchMock).toHaveBeenCalledTimes(1);
+
+          await act(async () => {
+            fetchDeferred.resolve(
+              new Response(JSON.stringify({ detail: "Upstream crash" }), {
+                status: 500,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+            await fetchDeferred.promise;
+          });
+          expect(
+            await screen.findByText(
+              "Error: Code explanation service temporarily unavailable.",
+            ),
+          ).toBeInTheDocument();
+        } else if (mode === "parse-reject") {
+          const form = screen
+            .getByRole("button", { name: LOADING_SUBMIT_LABEL })
+            .closest("form");
+          act(() => {
+            fireEvent.submit(form);
+          });
+          expect(fetchMock).toHaveBeenCalledTimes(1);
+
+          await act(async () => {
+            jsonDeferred.reject(new SyntaxError("Unexpected end of JSON"));
+            try {
+              await jsonDeferred.promise;
+            } catch {
+              // Handled in component
+            }
+          });
+          expect(
+            await screen.findByText("Error: Backend connection failed."),
+          ).toBeInTheDocument();
+        } else if (mode === "missing-user") {
+          expect(
+            await screen.findByText(
+              "Error: Authentication required. Please sign in to use this tool.",
+            ),
+          ).toBeInTheDocument();
+          auth.currentUser = syntheticUser;
+        } else {
+          expect(
+            await screen.findByText(
+              "Error: Authentication required. Please sign in again.",
+            ),
+          ).toBeInTheDocument();
+        }
+
+        if (mode === "token-reject") {
+          getIdToken.mockResolvedValue("synthetic-ce-retry-token-ok");
+        }
+
+        const retryButton = screen.getByRole("button", {
+          name: IDLE_SUBMIT_LABEL,
+        });
+        expect(retryButton).toBeEnabled();
+
+        await user.click(retryButton);
+        expect(
+          await screen.findByText(`Recovered after ${mode}.`),
+        ).toBeInTheDocument();
+      },
+    );
+
+    it("keeps empty and whitespace validation intact without acquiring or stranding the submission lock", async () => {
+      const user = userEvent.setup();
+      const { syntheticUser } = renderAuthenticatedCodeExplain();
+
+      enqueueJsonResponse(
+        createValidExplainPayload({ summary: "Succeeded after validation." }),
+      );
+
+      const submitBtn = screen.getByRole("button", { name: IDLE_SUBMIT_LABEL });
+      const form = submitBtn.closest("form");
+
+      act(() => {
+        fireEvent.submit(form);
+      });
+      await user.type(screen.getByPlaceholderText(CODE_PLACEHOLDER), "   \t ");
+      act(() => {
+        fireEvent.submit(form);
+      });
+
+      expect(syntheticUser.getIdToken).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(submitBtn).toBeEnabled();
+
+      await fillAndSubmitCode(user, "const valid = true;");
+      expect(
+        await screen.findByText("Succeeded after validation."),
+      ).toBeInTheDocument();
+      expect(syntheticUser.getIdToken).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   // CE-13
