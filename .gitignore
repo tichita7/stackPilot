@@ -31,6 +31,7 @@ build
 .vercel
 coverage
 package-lock.json
+!/client/package-lock.json
 
 # Python
 server/venv/
