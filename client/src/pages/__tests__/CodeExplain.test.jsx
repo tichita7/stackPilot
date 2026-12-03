@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   MemoryRouter,
@@ -547,10 +547,68 @@ describe("CodeExplain", () => {
     expect(screen.getByTestId("current-path").textContent).toBe(ROUTE_PATH);
   });
 
+  // Non-Error getIdToken rejections (Step 9)
+  it.each([
+    {
+      label: "null",
+      rejectionValue: null,
+      leakPattern: null,
+    },
+    {
+      label: "undefined",
+      rejectionValue: undefined,
+      leakPattern: null,
+    },
+    {
+      label: "raw diagnostic string",
+      rejectionValue: "synthetic-auth-trace: endpoint offline",
+      leakPattern: /synthetic-auth-trace/i,
+    },
+    {
+      label: "object containing diagnostic message",
+      rejectionValue: { message: "synthetic-auth-object-leak" },
+      leakPattern: /synthetic-auth-object-leak/i,
+    },
+  ])(
+    "shows safe session error without calling fetch when getIdToken rejects with $label",
+    async ({ rejectionValue, leakPattern }) => {
+      const user = userEvent.setup();
+      const getIdToken = vi.fn().mockRejectedValue(rejectionValue);
+      renderAuthenticatedCodeExplain({ getIdToken });
+
+      await fillAndSubmitCode(user, "const n = 2;");
+
+      expect(getIdToken).toHaveBeenCalledTimes(1);
+      expect(getIdToken).toHaveBeenCalledWith();
+      expect(
+        screen.getByText(
+          "Error: Unable to verify your session. Please sign in again.",
+        ),
+      ).toBeInTheDocument();
+      if (leakPattern) {
+        expect(screen.queryByText(leakPattern)).not.toBeInTheDocument();
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+      expect(screen.queryByText("Executive Summary")).not.toBeInTheDocument();
+      expect(mockSignOut).not.toHaveBeenCalled();
+      expect(screen.getByTestId("current-path").textContent).toBe(ROUTE_PATH);
+    },
+  );
+
   // CE-08
   it.each([
     { label: "empty string", tokenValue: "" },
     { label: "whitespace-only string", tokenValue: "   \t " },
+    { label: "truthy number", tokenValue: 12345 },
+    { label: "plain object", tokenValue: {} },
+    { label: "non-empty array", tokenValue: ["synthetic-token"] },
+    { label: "boolean false", tokenValue: false },
+    { label: "zero number", tokenValue: 0 },
+    { label: "null value", tokenValue: null },
+    { label: "undefined value", tokenValue: undefined },
   ])(
     "rejects $label token returned by getIdToken without calling fetch",
     async ({ tokenValue }) => {
@@ -567,6 +625,9 @@ describe("CodeExplain", () => {
           "Error: Authentication required. Please sign in again.",
         ),
       ).toBeInTheDocument();
+      expect(
+        screen.queryByText(/trim is not a function/i),
+      ).not.toBeInTheDocument();
       expect(fetchMock).not.toHaveBeenCalled();
       expect(
         screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
@@ -635,9 +696,11 @@ describe("CodeExplain", () => {
   });
 
   // CE-11
-  it("preserves untrimmed source code and sends explicit React/JSX language value", async () => {
+  it("preserves untrimmed source code, whitespace-padded valid token, and sends React/JSX language value", async () => {
     const user = userEvent.setup();
-    const getIdToken = vi.fn().mockResolvedValue("synthetic-token-ce11");
+    const getIdToken = vi
+      .fn()
+      .mockResolvedValue("  synthetic-token-ce11-padded  ");
     renderAuthenticatedCodeExplain({ getIdToken });
 
     enqueueJsonResponse(createValidExplainPayload());
@@ -652,7 +715,7 @@ describe("CodeExplain", () => {
     expect(parsedBody).toEqual({
       code: "  const App = () => <div />;\n",
       language: "React/JSX",
-      id_token: "synthetic-token-ce11",
+      id_token: "  synthetic-token-ce11-padded  ",
     });
   });
 
@@ -1029,6 +1092,18 @@ describe("CodeExplain", () => {
       expectedError:
         "Error: Your session has expired or is invalid. Please sign in again.",
     },
+    {
+      label: "rejected response.json() with object on 502",
+      setupResponse: () =>
+        enqueueResponseDouble({
+          ok: false,
+          status: 502,
+          json: () =>
+            Promise.reject({ message: "Synthetic parser object leak" }),
+        }),
+      expectedError:
+        "Error: Unable to generate a valid code explanation. Please try again.",
+    },
   ])(
     "safely handles unsafe HTTP error body: $label",
     async ({ setupResponse, expectedError }) => {
@@ -1042,7 +1117,7 @@ describe("CodeExplain", () => {
       expect(screen.queryByText(/Traceback/i)).not.toBeInTheDocument();
       expect(screen.queryByText(/Bad Gateway/i)).not.toBeInTheDocument();
       expect(
-        screen.queryByText(/Synthetic parser fault/i),
+        screen.queryByText(/Synthetic parser/i),
       ).not.toBeInTheDocument();
       expect(
         screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
@@ -1052,14 +1127,22 @@ describe("CodeExplain", () => {
   );
 
   // CE-20
-  it("renders visible error state on fetch network rejection, restores button, and allows retry", async () => {
+  it("renders exact safe fallback without leaking network exception text and allows manual retry", async () => {
     const user = userEvent.setup();
     renderAuthenticatedCodeExplain();
 
-    enqueueFetchRejection(new Error("Simulated network disconnect"));
+    enqueueFetchRejection(
+      new Error("Simulated network disconnect https://internal.invalid"),
+    );
     await fillAndSubmitCode(user, "const netTest = 1;");
 
-    expect(await screen.findByText(/^Error:/)).toBeInTheDocument();
+    expect(
+      await screen.findByText("Error: Backend connection failed."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Simulated network disconnect/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/internal\.invalid/i)).not.toBeInTheDocument();
     expect(screen.queryByText("Executive Summary")).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
@@ -1071,6 +1154,108 @@ describe("CodeExplain", () => {
 
     expect(await screen.findByText("Executive Summary")).toBeInTheDocument();
     expect(screen.queryByText(/^Error:/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // Unexpected fetch rejection matrix (Step 10)
+  it.each([
+    {
+      label: "TypeError with synthetic internal URL and diagnostic",
+      rejectionValue: new TypeError(
+        "Failed to fetch https://upstream.internal.test/v1/explain?trace=1",
+      ),
+      leakPattern: /upstream\.internal\.test/i,
+    },
+    {
+      label: "DOMException AbortError",
+      rejectionValue: new DOMException(
+        "Synthetic abort diagnostic text",
+        "AbortError",
+      ),
+      leakPattern: /Synthetic abort diagnostic text/i,
+    },
+    {
+      label: "raw string containing diagnostics",
+      rejectionValue: "raw-network-diagnostic-string",
+      leakPattern: /raw-network-diagnostic-string/i,
+    },
+    {
+      label: "null rejection",
+      rejectionValue: null,
+      leakPattern: null,
+    },
+    {
+      label: "undefined rejection",
+      rejectionValue: undefined,
+      leakPattern: null,
+    },
+    {
+      label: "plain object without message",
+      rejectionValue: { code: "ECONNRESET" },
+      leakPattern: /ECONNRESET/i,
+    },
+    {
+      label: "object with message containing synthetic diagnostics",
+      rejectionValue: { message: "synthetic-upstream-object-diagnostic" },
+      leakPattern: /synthetic-upstream-object-diagnostic/i,
+    },
+    {
+      label: "ordinary Error impersonating an approved backend message",
+      rejectionValue: new Error("Authentication token required. Please sign in."),
+      leakPattern: /Authentication token required\. Please sign in\./i,
+    },
+  ])(
+    "maps unexpected fetch rejection ($label) to exact safe fallback",
+    async ({ rejectionValue, leakPattern }) => {
+      const user = userEvent.setup();
+      renderAuthenticatedCodeExplain();
+
+      enqueueFetchRejection(rejectionValue);
+      await fillAndSubmitCode(user, "const rejectCase = 1;");
+
+      expect(
+        await screen.findByText("Error: Backend connection failed."),
+      ).toBeInTheDocument();
+      if (leakPattern) {
+        expect(screen.queryByText(leakPattern)).not.toBeInTheDocument();
+      }
+      expect(screen.queryByText("Executive Summary")).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(mockSignOut).not.toHaveBeenCalled();
+      expect(screen.getByTestId("current-path").textContent).toBe(ROUTE_PATH);
+    },
+  );
+
+  // Recovery after null fetch rejection (Step 11)
+  it("recovers cleanly from a null fetch rejection on subsequent manual retry", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedCodeExplain();
+
+    enqueueFetchRejection(null);
+    await fillAndSubmitCode(user, "const recover = 1;");
+
+    expect(
+      await screen.findByText("Error: Backend connection failed."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    enqueueJsonResponse(createValidExplainPayload());
+    await user.click(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }));
+
+    expect(await screen.findByText("Executive Summary")).toBeInTheDocument();
+    expect(screen.queryByText(/^Error:/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -1172,6 +1357,16 @@ describe("CodeExplain", () => {
       label: "invalid JSON HTTP 200 body",
       setupResponse: () =>
         enqueueTextResponse("not json", 200, "application/json"),
+      expectedError: "Error: Backend connection failed.",
+    },
+    {
+      label: "rejected response.json() with null on HTTP 200",
+      setupResponse: () =>
+        enqueueResponseDouble({
+          ok: true,
+          status: 200,
+          json: () => Promise.reject(null),
+        }),
       expectedError: "Error: Backend connection failed.",
     },
     {
@@ -1672,7 +1867,9 @@ describe("CodeExplain", () => {
 
     expect(mockSignOut).toHaveBeenCalledTimes(1);
     expect(mockSignOut).toHaveBeenCalledWith(auth);
-    expect(screen.getByTestId("current-path").textContent).toBe("/");
+    await waitFor(() => {
+      expect(screen.getByTestId("current-path").textContent).toBe("/");
+    });
     expect(screen.getByText("Home Destination")).toBeInTheDocument();
   });
 });

@@ -7,6 +7,8 @@ import { useNavigate } from "react-router-dom";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oom6.onrender.com";
 
+class SafeToolError extends Error {}
+
 const CodeExplain = () => {
   const [user, setUser] = useState(null);
   const navigate = useNavigate();
@@ -43,18 +45,18 @@ const CodeExplain = () => {
 
     try {
       if (!auth.currentUser) {
-        throw new Error("Authentication required. Please sign in to use this tool.");
+        throw new SafeToolError("Authentication required. Please sign in to use this tool.");
       }
 
       let idToken = "";
       try {
         idToken = await auth.currentUser.getIdToken();
       } catch {
-        throw new Error("Unable to verify your session. Please sign in again.");
+        throw new SafeToolError("Unable to verify your session. Please sign in again.");
       }
 
-      if (!idToken || !idToken.trim()) {
-        throw new Error("Authentication required. Please sign in again.");
+      if (typeof idToken !== "string" || !idToken.trim()) {
+        throw new SafeToolError("Authentication required. Please sign in again.");
       }
 
       const response = await fetch(
@@ -82,39 +84,39 @@ const CodeExplain = () => {
             "Token verification unavailable.",
           ];
           if (ALLOWED_AUTH_MESSAGES.includes(detail)) {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Your session has expired or is invalid. Please sign in again.");
+          throw new SafeToolError("Your session has expired or is invalid. Please sign in again.");
         }
         if (response.status === 503 && errData?.detail === "Authentication verification temporarily unavailable.") {
-          throw new Error("Authentication verification temporarily unavailable.");
+          throw new SafeToolError("Authentication verification temporarily unavailable.");
         }
         const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
         if (response.status === 400) {
           if (detail === "Source code is required.") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Source code is required.");
+          throw new SafeToolError("Source code is required.");
         }
         if (response.status === 502) {
           if (detail === "Unable to generate a valid code explanation. Please try again.") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Unable to generate a valid code explanation. Please try again.");
+          throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
         }
         if (response.status === 500) {
           if (detail === "Code explanation service temporarily unavailable.") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Code explanation service temporarily unavailable.");
+          throw new SafeToolError("Code explanation service temporarily unavailable.");
         }
-        throw new Error("Backend connection failed.");
+        throw new SafeToolError("Backend connection failed.");
       }
 
       const data = await response.json().catch(() => null);
 
       if (!data || typeof data !== "object" || Array.isArray(data)) {
-        throw new Error("Backend connection failed.");
+        throw new SafeToolError("Backend connection failed.");
       }
 
       // Backward-compatibility: legacy HTTP 200 failure check
@@ -122,19 +124,19 @@ const CodeExplain = () => {
         typeof data.summary === "string" &&
         data.summary.trim() === "Unable to compile structural breakdown"
       ) {
-        throw new Error("Unable to generate a valid code explanation. Please try again.");
+        throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
       }
 
       // Validate fields consumed by React:
       if (typeof data.summary !== "string" || !data.summary.trim()) {
-        throw new Error("Unable to generate a valid code explanation. Please try again.");
+        throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
       }
 
       if (
         !Array.isArray(data.breakdown) ||
         !data.breakdown.every((item) => typeof item === "string")
       ) {
-        throw new Error("Unable to generate a valid code explanation. Please try again.");
+        throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
       }
 
       if (
@@ -144,20 +146,24 @@ const CodeExplain = () => {
         typeof data.complexity.time !== "string" ||
         typeof data.complexity.space !== "string"
       ) {
-        throw new Error("Unable to generate a valid code explanation. Please try again.");
+        throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
       }
 
       if (
         !Array.isArray(data.improvements) ||
         !data.improvements.every((item) => typeof item === "string")
       ) {
-        throw new Error("Unable to generate a valid code explanation. Please try again.");
+        throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
       }
 
       setResult(data);
       setActiveTab("overview");
     } catch (err) {
-      setError(err.message);
+      setError(
+        err instanceof SafeToolError
+          ? err.message
+          : "Backend connection failed.",
+      );
     } finally {
       setLoading(false);
     }

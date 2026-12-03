@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   MemoryRouter,
@@ -566,10 +566,70 @@ describe("DebugAssistant", () => {
     );
   });
 
+  // Non-Error getIdToken rejections (Step 9)
+  it.each([
+    {
+      label: "null",
+      rejectionValue: null,
+      leakPattern: null,
+    },
+    {
+      label: "undefined",
+      rejectionValue: undefined,
+      leakPattern: null,
+    },
+    {
+      label: "raw diagnostic string",
+      rejectionValue: "synthetic-auth-trace: endpoint offline",
+      leakPattern: /synthetic-auth-trace/i,
+    },
+    {
+      label: "object containing diagnostic message",
+      rejectionValue: { message: "synthetic-auth-object-leak" },
+      leakPattern: /synthetic-auth-object-leak/i,
+    },
+  ])(
+    "shows safe session error without calling fetch when getIdToken rejects with $label",
+    async ({ rejectionValue, leakPattern }) => {
+      const user = userEvent.setup();
+      const getIdToken = vi.fn().mockRejectedValue(rejectionValue);
+      renderAuthenticatedDebugAssistant({ getIdToken });
+
+      await fillAndSubmitError(user, "Token non-Error rejection");
+
+      expect(getIdToken).toHaveBeenCalledTimes(1);
+      expect(getIdToken).toHaveBeenCalledWith();
+      expect(
+        screen.getByText(
+          "Telemetry Fault: Unable to verify your session. Please sign in again.",
+        ),
+      ).toBeInTheDocument();
+      if (leakPattern) {
+        expect(screen.queryByText(leakPattern)).not.toBeInTheDocument();
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+      expect(mockSignOut).not.toHaveBeenCalled();
+      expect(screen.getByTestId("current-path").textContent).toBe(
+        UNAUTHORIZED_ROUTE_PATH,
+      );
+    },
+  );
+
   // DA-08
   it.each([
     { label: "empty string", tokenValue: "" },
     { label: "whitespace-only string", tokenValue: "   \t " },
+    { label: "truthy number", tokenValue: 12345 },
+    { label: "plain object", tokenValue: {} },
+    { label: "non-empty array", tokenValue: ["synthetic-token"] },
+    { label: "boolean false", tokenValue: false },
+    { label: "zero number", tokenValue: 0 },
+    { label: "null value", tokenValue: null },
+    { label: "undefined value", tokenValue: undefined },
   ])(
     "rejects $label token returned by getIdToken without calling fetch",
     async ({ tokenValue }) => {
@@ -586,6 +646,9 @@ describe("DebugAssistant", () => {
           "Telemetry Fault: Authentication required. Please sign in again.",
         ),
       ).toBeInTheDocument();
+      expect(
+        screen.queryByText(/trim is not a function/i),
+      ).not.toBeInTheDocument();
       expect(fetchMock).not.toHaveBeenCalled();
       expect(
         screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
@@ -660,9 +723,11 @@ describe("DebugAssistant", () => {
   });
 
   // DA-11
-  it("preserves untrimmed inputs and sends explicit selected language in request JSON", async () => {
+  it("preserves untrimmed inputs, whitespace-padded valid token, and sends explicit language in JSON", async () => {
     const user = userEvent.setup();
-    const getIdToken = vi.fn().mockResolvedValue("synthetic-token-da11");
+    const getIdToken = vi
+      .fn()
+      .mockResolvedValue("  synthetic-token-da11-padded  ");
     renderAuthenticatedDebugAssistant({ getIdToken });
 
     enqueueJsonResponse(createValidDebugPayload());
@@ -679,7 +744,7 @@ describe("DebugAssistant", () => {
       code: "  console.log(item);\n",
       error: "  ReferenceError: item is not defined  ",
       language: "TypeScript",
-      id_token: "synthetic-token-da11",
+      id_token: "  synthetic-token-da11-padded  ",
     });
   });
 
@@ -1067,6 +1132,18 @@ describe("DebugAssistant", () => {
       expectedError:
         "Telemetry Fault: Your session has expired or is invalid. Please sign in again.",
     },
+    {
+      label: "rejected response.json() with object on 502",
+      setupResponse: () =>
+        enqueueResponseDouble({
+          ok: false,
+          status: 502,
+          json: () =>
+            Promise.reject({ message: "Synthetic parser object leak" }),
+        }),
+      expectedError:
+        "Telemetry Fault: Unable to generate a valid debug analysis. Please try again.",
+    },
   ])(
     "safely handles unsafe HTTP error body: $label",
     async ({ setupResponse, expectedError }) => {
@@ -1080,7 +1157,7 @@ describe("DebugAssistant", () => {
       expect(screen.queryByText(/Traceback/i)).not.toBeInTheDocument();
       expect(screen.queryByText(/Bad Gateway/i)).not.toBeInTheDocument();
       expect(
-        screen.queryByText(/Synthetic parser fault/i),
+        screen.queryByText(/Synthetic parser/i),
       ).not.toBeInTheDocument();
       expect(
         screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
@@ -1090,26 +1167,144 @@ describe("DebugAssistant", () => {
   );
 
   // DA-20
-  it("renders visible error state on fetch network rejection, restores button, and allows retry", async () => {
+  it("renders exact safe fallback without leaking network exception text and allows manual retry", async () => {
     const user = userEvent.setup();
     renderAuthenticatedDebugAssistant();
 
-    enqueueFetchRejection(new Error("Simulated network failure"));
+    enqueueFetchRejection(
+      new Error("Simulated internal socket failure https://internal.invalid"),
+    );
     await fillAndSubmitError(user, "Network drop error");
 
-    expect(await screen.findByText(/Telemetry Fault:/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        "Telemetry Fault: Telemetry validation diagnostic failure.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Simulated internal socket failure/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/internal\.invalid/i)).not.toBeInTheDocument();
     expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
     ).toBeEnabled();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Retry succeeds cleanly without repeating failure
+    // Retry clears previous error and succeeds cleanly without extra fetches
     enqueueJsonResponse(createValidDebugPayload());
     await user.click(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }));
 
     expect(await screen.findByText("Root Cause Analysis")).toBeInTheDocument();
     expect(screen.queryByText(/Telemetry Fault:/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // Unexpected fetch rejection matrix (Step 10)
+  it.each([
+    {
+      label: "TypeError with synthetic internal URL and diagnostic",
+      rejectionValue: new TypeError(
+        "Failed to fetch https://upstream.internal.test/v1/debug?trace=1",
+      ),
+      leakPattern: /upstream\.internal\.test/i,
+    },
+    {
+      label: "DOMException AbortError",
+      rejectionValue: new DOMException(
+        "Synthetic abort diagnostic text",
+        "AbortError",
+      ),
+      leakPattern: /Synthetic abort diagnostic text/i,
+    },
+    {
+      label: "raw string containing diagnostics",
+      rejectionValue: "raw-network-diagnostic-string",
+      leakPattern: /raw-network-diagnostic-string/i,
+    },
+    {
+      label: "null rejection",
+      rejectionValue: null,
+      leakPattern: null,
+    },
+    {
+      label: "undefined rejection",
+      rejectionValue: undefined,
+      leakPattern: null,
+    },
+    {
+      label: "plain object without message",
+      rejectionValue: { code: "ECONNRESET" },
+      leakPattern: /ECONNRESET/i,
+    },
+    {
+      label: "object with message containing synthetic diagnostics",
+      rejectionValue: { message: "synthetic-upstream-object-diagnostic" },
+      leakPattern: /synthetic-upstream-object-diagnostic/i,
+    },
+    {
+      label: "ordinary Error impersonating an approved backend message",
+      rejectionValue: new Error("Authentication token required. Please sign in."),
+      leakPattern: /Authentication token required\. Please sign in\./i,
+    },
+  ])(
+    "maps unexpected fetch rejection ($label) to exact safe fallback",
+    async ({ rejectionValue, leakPattern }) => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      enqueueFetchRejection(rejectionValue);
+      await fillAndSubmitError(user, "Unexpected fetch rejection case");
+
+      expect(
+        await screen.findByText(
+          "Telemetry Fault: Telemetry validation diagnostic failure.",
+        ),
+      ).toBeInTheDocument();
+      if (leakPattern) {
+        expect(screen.queryByText(leakPattern)).not.toBeInTheDocument();
+      }
+      expect(screen.queryByText("Root Cause Analysis")).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(mockSignOut).not.toHaveBeenCalled();
+      expect(screen.getByTestId("current-path").textContent).toBe(
+        UNAUTHORIZED_ROUTE_PATH,
+      );
+    },
+  );
+
+  // Recovery after null fetch rejection (Step 11)
+  it("recovers cleanly from a null fetch rejection on subsequent manual retry", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    enqueueFetchRejection(null);
+    await fillAndSubmitError(user, "Null rejection recovery");
+
+    expect(
+      await screen.findByText(
+        "Telemetry Fault: Telemetry validation diagnostic failure.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    enqueueJsonResponse(createValidDebugPayload());
+    await user.click(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }));
+
+    expect(await screen.findByText("Root Cause Analysis")).toBeInTheDocument();
+    expect(screen.queryByText(/Telemetry Fault:/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+    ).toBeEnabled();
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -1211,6 +1406,16 @@ describe("DebugAssistant", () => {
       label: "invalid JSON HTTP 200 body",
       setupResponse: () =>
         enqueueTextResponse("not json", 200, "application/json"),
+      expectedError: "Telemetry Fault: Telemetry validation diagnostic failure.",
+    },
+    {
+      label: "rejected response.json() with null on HTTP 200",
+      setupResponse: () =>
+        enqueueResponseDouble({
+          ok: true,
+          status: 200,
+          json: () => Promise.reject(null),
+        }),
       expectedError: "Telemetry Fault: Telemetry validation diagnostic failure.",
     },
     {
@@ -1726,7 +1931,9 @@ describe("DebugAssistant", () => {
 
     expect(mockSignOut).toHaveBeenCalledTimes(1);
     expect(mockSignOut).toHaveBeenCalledWith(auth);
-    expect(screen.getByTestId("current-path").textContent).toBe("/");
+    await waitFor(() => {
+      expect(screen.getByTestId("current-path").textContent).toBe("/");
+    });
     expect(screen.getByText("Home Destination")).toBeInTheDocument();
   });
 });

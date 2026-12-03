@@ -7,6 +7,8 @@ import { useNavigate } from "react-router-dom";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oom6.onrender.com";
 
+class SafeToolError extends Error {}
+
 const DebugAssistant = () => {
   const [user, setUser] = useState(null);
   const navigate = useNavigate();
@@ -43,18 +45,18 @@ const DebugAssistant = () => {
 
     try {
       if (!auth.currentUser) {
-        throw new Error("Authentication required. Please sign in to use this tool.");
+        throw new SafeToolError("Authentication required. Please sign in to use this tool.");
       }
 
       let idToken = "";
       try {
         idToken = await auth.currentUser.getIdToken();
       } catch {
-        throw new Error("Unable to verify your session. Please sign in again.");
+        throw new SafeToolError("Unable to verify your session. Please sign in again.");
       }
 
-      if (!idToken || !idToken.trim()) {
-        throw new Error("Authentication required. Please sign in again.");
+      if (typeof idToken !== "string" || !idToken.trim()) {
+        throw new SafeToolError("Authentication required. Please sign in again.");
       }
 
       const response = await fetch(
@@ -83,39 +85,39 @@ const DebugAssistant = () => {
             "Token verification unavailable.",
           ];
           if (ALLOWED_AUTH_MESSAGES.includes(detail)) {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Your session has expired or is invalid. Please sign in again.");
+          throw new SafeToolError("Your session has expired or is invalid. Please sign in again.");
         }
         if (response.status === 503 && errData?.detail === "Authentication verification temporarily unavailable.") {
-          throw new Error("Authentication verification temporarily unavailable.");
+          throw new SafeToolError("Authentication verification temporarily unavailable.");
         }
         const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
         if (response.status === 400) {
           if (detail === "Error description is required.") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Error description is required.");
+          throw new SafeToolError("Error description is required.");
         }
         if (response.status === 502) {
           if (detail === "Unable to generate a valid debug analysis. Please try again.") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Unable to generate a valid debug analysis. Please try again.");
+          throw new SafeToolError("Unable to generate a valid debug analysis. Please try again.");
         }
         if (response.status === 500) {
           if (detail === "Debug analysis service temporarily unavailable.") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Debug analysis service temporarily unavailable.");
+          throw new SafeToolError("Debug analysis service temporarily unavailable.");
         }
-        throw new Error("Telemetry validation diagnostic failure.");
+        throw new SafeToolError("Telemetry validation diagnostic failure.");
       }
 
       const data = await response.json().catch(() => null);
 
       if (!data || typeof data !== "object" || Array.isArray(data)) {
-        throw new Error("Telemetry validation diagnostic failure.");
+        throw new SafeToolError("Telemetry validation diagnostic failure.");
       }
 
       // Backward-compatibility: legacy HTTP 200 formatting failure check
@@ -123,7 +125,7 @@ const DebugAssistant = () => {
         typeof data.rootCause === "string" &&
         data.rootCause.trim() === "Unable to analyze error context due to formatting mismatch."
       ) {
-        throw new Error("Unable to generate a valid debug analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid debug analysis. Please try again.");
       }
 
       // Validate fields consumed by React:
@@ -134,35 +136,39 @@ const DebugAssistant = () => {
         data.confidence < 0 ||
         data.confidence > 100
       ) {
-        throw new Error("Unable to generate a valid debug analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid debug analysis. Please try again.");
       }
 
       if (typeof data.rootCause !== "string" || !data.rootCause.trim()) {
-        throw new Error("Unable to generate a valid debug analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid debug analysis. Please try again.");
       }
 
       if (
         !Array.isArray(data.technicalExplanation) ||
         !data.technicalExplanation.every((item) => typeof item === "string")
       ) {
-        throw new Error("Unable to generate a valid debug analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid debug analysis. Please try again.");
       }
 
       if (typeof data.fixedCode !== "string") {
-        throw new Error("Unable to generate a valid debug analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid debug analysis. Please try again.");
       }
 
       if (
         !Array.isArray(data.prevention) ||
         !data.prevention.every((item) => typeof item === "string")
       ) {
-        throw new Error("Unable to generate a valid debug analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid debug analysis. Please try again.");
       }
 
       setResult(data);
       setActiveTab("overview");
     } catch (err) {
-      setError(err.message);
+      setError(
+        err instanceof SafeToolError
+          ? err.message
+          : "Telemetry validation diagnostic failure.",
+      );
     } finally {
       setLoading(false);
     }
