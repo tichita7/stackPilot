@@ -1,0 +1,9 @@
+fastapi==0.165.1
+uvicorn==0.55.0
+groq==1.7.0
+python-dotenv==1.2.4
+pypdf==7.2.0
+psycopg2-binary==2.9.13
+requests==2.34.2
+firebase-admin==7.8.0
+python-multipart==0.0.34
