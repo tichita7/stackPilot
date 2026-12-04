@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../firebase";
 import NavLogo from "../components/NavLogo";
@@ -6,6 +6,13 @@ import CustomUserMenu from "../components/CustomUserMenu";
 import { useNavigate } from "react-router-dom";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oom6.onrender.com";
+
+class SafeToolError extends Error {}
+
+const getAuthUid = (user) =>
+  user && typeof user.uid === "string" && user.uid.trim().length > 0
+    ? user.uid
+    : null;
 
 const RepositoryCopilot = () => {
   const [user, setUser] = useState(null);
@@ -17,6 +24,12 @@ const RepositoryCopilot = () => {
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
   const [activeTab, setActiveTab] = useState("overview");
+  const isMountedRef = useRef(false);
+  const activeRequestRef = useRef(null);
+  const requestCounterRef = useRef(0);
+  const authSessionRef = useRef(1);
+  const authUidRef = useRef(undefined);
+  const lastContentOwnerUidRef = useRef(undefined);
 
   const F = { fontFamily: "'DM Mono', monospace" };
   const BG = "#252523";
@@ -27,34 +40,117 @@ const RepositoryCopilot = () => {
   const TECH_BLUE = "#6d7bf1";
   const SUCCESS_GREEN = "#4ade80";
 
+  useLayoutEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const active = activeRequestRef.current;
+      if (active) {
+        activeRequestRef.current = null;
+        active.controller.abort();
+      }
+    };
+  }, []);
+
   useEffect(() => {
+    let isActiveSubscription = true;
     document.title = "StackPilot - Repository Copilot";
-    const unsub = onAuthStateChanged(auth, setUser);
-    return () => unsub();
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      if (!isActiveSubscription || !isMountedRef.current) return;
+      const nextUid = getAuthUid(nextUser);
+      const resetForSessionChange = () => {
+        authSessionRef.current += 1;
+        const active = activeRequestRef.current;
+        if (active) {
+          activeRequestRef.current = null;
+          active.controller.abort();
+        }
+        lastContentOwnerUidRef.current = undefined;
+        setLoading(false);
+        setResult(null);
+        setError(null);
+        setActiveTab("overview");
+      };
+
+      if (authUidRef.current === undefined) {
+        authUidRef.current = nextUid;
+        const activeMismatch = Boolean(
+          activeRequestRef.current &&
+            activeRequestRef.current.ownerUid !== nextUid,
+        );
+        const contentMismatch =
+          lastContentOwnerUidRef.current !== undefined &&
+          lastContentOwnerUidRef.current !== nextUid;
+        if (activeMismatch || contentMismatch) {
+          resetForSessionChange();
+        }
+      } else if (authUidRef.current !== nextUid) {
+        authUidRef.current = nextUid;
+        resetForSessionChange();
+      }
+      setUser(nextUser);
+    });
+    return () => {
+      isActiveSubscription = false;
+      unsub();
+    };
   }, []);
 
   const handleAnalyze = async (e) => {
     e?.preventDefault();
-    if (!url) return;
+    if (activeRequestRef.current !== null) return;
 
+    if (!url || !url.trim()) {
+      lastContentOwnerUidRef.current = getAuthUid(auth.currentUser);
+      setResult(null);
+      setError("Repository URL is required.");
+      return;
+    }
+
+    const requestUser = auth.currentUser;
+    const ownerUid = getAuthUid(requestUser);
+    if (!requestUser || !ownerUid) {
+      lastContentOwnerUidRef.current = ownerUid;
+      setResult(null);
+      setError("Authentication required. Please sign in to use this tool.");
+      return;
+    }
+
+    const requestId = ++requestCounterRef.current;
+    const sessionId = authSessionRef.current;
+    const controller = new AbortController();
+
+    const isRequestCurrent = () =>
+      isMountedRef.current &&
+      activeRequestRef.current?.requestId === requestId &&
+      authSessionRef.current === sessionId &&
+      !controller.signal.aborted &&
+      getAuthUid(auth.currentUser) === ownerUid;
+
+    activeRequestRef.current = {
+      requestId,
+      sessionId,
+      ownerUid,
+      controller,
+    };
+    lastContentOwnerUidRef.current = ownerUid;
     setLoading(true);
     setError(null);
     setResult(null);
 
     try {
-      if (!auth.currentUser) {
-        throw new Error("Authentication required. Please sign in to use this tool.");
-      }
-
       let idToken = "";
       try {
-        idToken = await auth.currentUser.getIdToken();
+        idToken = await requestUser.getIdToken();
       } catch {
-        throw new Error("Unable to verify your session. Please sign in again.");
+        if (!isRequestCurrent()) return;
+        throw new SafeToolError("Unable to verify your session. Please sign in again.");
       }
 
-      if (!idToken || !idToken.trim()) {
-        throw new Error("Authentication required. Please sign in again.");
+      if (!isRequestCurrent()) return;
+
+      if (typeof idToken !== "string" || !idToken.trim()) {
+        throw new SafeToolError("Authentication required. Please sign in again.");
       }
 
       const response = await fetch(
@@ -67,11 +163,15 @@ const RepositoryCopilot = () => {
             goal: goal,
             id_token: idToken,
           }),
+          signal: controller.signal,
         },
       );
 
+      if (!isRequestCurrent()) return;
+
       if (!response.ok) {
         const errData = await response.json().catch(() => null);
+        if (!isRequestCurrent()) return;
         if (response.status === 401) {
           const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
           const ALLOWED_AUTH_MESSAGES = [
@@ -82,44 +182,44 @@ const RepositoryCopilot = () => {
             "Token verification unavailable.",
           ];
           if (ALLOWED_AUTH_MESSAGES.includes(detail)) {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Your session has expired or is invalid. Please sign in again.");
+          throw new SafeToolError("Your session has expired or is invalid. Please sign in again.");
         }
         if (response.status === 503 && errData?.detail === "Authentication verification temporarily unavailable.") {
-          throw new Error("Authentication verification temporarily unavailable.");
+          throw new SafeToolError("Authentication verification temporarily unavailable.");
         }
         const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
 
         if (response.status === 400) {
           if (detail === "Invalid GitHub repository location format. Use https://github.com/owner/repo") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Invalid GitHub repository location format. Use https://github.com/owner/repo");
+          throw new SafeToolError("Invalid GitHub repository location format. Use https://github.com/owner/repo");
         }
         if (response.status === 403) {
           if (detail === "GitHub repository access is restricted.") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("GitHub repository access is restricted.");
+          throw new SafeToolError("GitHub repository access is restricted.");
         }
         if (response.status === 404) {
           if (detail === "GitHub repository not found or is private.") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("GitHub repository not found or is private.");
+          throw new SafeToolError("GitHub repository not found or is private.");
         }
         if (response.status === 429) {
           if (detail === "GitHub request limit reached. Please try again later.") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("GitHub request limit reached. Please try again later.");
+          throw new SafeToolError("GitHub request limit reached. Please try again later.");
         }
         if (response.status === 504) {
           if (detail === "GitHub request timed out. Please try again.") {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("GitHub request timed out. Please try again.");
+          throw new SafeToolError("GitHub request timed out. Please try again.");
         }
         if (response.status === 502) {
           if (
@@ -127,65 +227,66 @@ const RepositoryCopilot = () => {
             detail === "Unable to retrieve valid repository information from GitHub." ||
             detail === "Unable to generate a valid repository analysis. Please try again."
           ) {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("GitHub service temporarily unavailable. Please try again.");
+          throw new SafeToolError("GitHub service temporarily unavailable. Please try again.");
         }
         if (response.status === 500) {
           if (
             detail === "Repository analysis service temporarily unavailable." ||
             detail === "Repository analysis failed. Please try again later."
           ) {
-            throw new Error(detail);
+            throw new SafeToolError(detail);
           }
-          throw new Error("Repository analysis service temporarily unavailable.");
+          throw new SafeToolError("Repository analysis service temporarily unavailable.");
         }
-        throw new Error("Failed to map repository.");
+        throw new SafeToolError("Failed to map repository.");
       }
 
       const data = await response.json().catch(() => null);
+      if (!isRequestCurrent()) return;
 
       if (!data || typeof data !== "object" || Array.isArray(data)) {
-        throw new Error("Failed to map repository.");
+        throw new SafeToolError("Failed to map repository.");
       }
 
       // Backward-compatibility: legacy HTTP 200 error payload check
       if (typeof data.error === "string" && data.error.trim()) {
         const errStr = data.error.trim();
         if (errStr === "Invalid GitHub repository location format. Use https://github.com/owner/repo") {
-          throw new Error(errStr);
+          throw new SafeToolError(errStr);
         }
-        throw new Error("Failed to map repository.");
+        throw new SafeToolError("Failed to map repository.");
       }
 
       // Backward-compatibility: legacy HTTP 200 analysis failure payload check
       if (typeof data.overview === "string" && data.overview.startsWith("Analysis failed.")) {
-        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid repository analysis. Please try again.");
       }
 
       if (typeof data.overview !== "string" || !data.overview.trim()) {
-        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid repository analysis. Please try again.");
       }
 
       if (
         !Array.isArray(data.tech_stack) ||
         !data.tech_stack.every((t) => typeof t === "string")
       ) {
-        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid repository analysis. Please try again.");
       }
 
       if (
         !Array.isArray(data.important_files) ||
         !data.important_files.every((f) => typeof f === "string")
       ) {
-        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid repository analysis. Please try again.");
       }
 
       if (
         !Array.isArray(data.quick_start) ||
         !data.quick_start.every((q) => typeof q === "string")
       ) {
-        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid repository analysis. Please try again.");
       }
 
       if (
@@ -194,7 +295,7 @@ const RepositoryCopilot = () => {
         Array.isArray(data.developer_insights) ||
         !Object.values(data.developer_insights).every((v) => typeof v === "string")
       ) {
-        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid repository analysis. Please try again.");
       }
 
       if (
@@ -206,15 +307,28 @@ const RepositoryCopilot = () => {
         !Array.isArray(data.change_plan.steps) ||
         !data.change_plan.steps.every((s) => typeof s === "string")
       ) {
-        throw new Error("Unable to generate a valid repository analysis. Please try again.");
+        throw new SafeToolError("Unable to generate a valid repository analysis. Please try again.");
       }
 
+      if (!isRequestCurrent()) return;
+      lastContentOwnerUidRef.current = ownerUid;
       setResult(data);
       setActiveTab("overview");
     } catch (err) {
-      setError(err.message);
+      if (!isRequestCurrent()) return;
+      lastContentOwnerUidRef.current = ownerUid;
+      setError(
+        err instanceof SafeToolError
+          ? err.message
+          : "Failed to map repository.",
+      );
     } finally {
-      setLoading(false);
+      if (activeRequestRef.current?.requestId === requestId) {
+        activeRequestRef.current = null;
+        if (isMountedRef.current) {
+          setLoading(false);
+        }
+      }
     }
   };
 
@@ -359,6 +473,7 @@ const RepositoryCopilot = () => {
                 </div>
                 <input
                   type="text"
+                  aria-label="Repository URL"
                   placeholder="https://github.com/facebook/react"
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
@@ -391,6 +506,7 @@ const RepositoryCopilot = () => {
                 </div>
                 <input
                   type="text"
+                  aria-label="Analysis goal"
                   placeholder="Map the routing architecture..."
                   value={goal}
                   onChange={(e) => setGoal(e.target.value)}
@@ -482,6 +598,7 @@ const RepositoryCopilot = () => {
           </form>
           {error && (
             <div
+              role="alert"
               style={{ ...F, fontSize: 12, color: "#ff5f57", marginTop: 16 }}
             >
               Error: {error}
@@ -732,9 +849,9 @@ const RepositoryCopilot = () => {
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                       {result.change_plan?.files_to_modify &&
                       result.change_plan.files_to_modify.length > 0 ? (
-                        result.change_plan.files_to_modify.map((f) => (
+                        result.change_plan.files_to_modify.map((f, idx) => (
                           <span
-                            key={f}
+                            key={`${f}-${idx}`}
                             style={{
                               background: "#222",
                               padding: "4px 8px",
@@ -789,7 +906,9 @@ const RepositoryCopilot = () => {
                           gap: 16,
                         }}
                       >
-                        <div style={{ color: TECH_BLUE, ...F }}>0{idx + 1}</div>
+                        <div style={{ color: TECH_BLUE, ...F }}>
+                          {String(idx + 1).padStart(2, "0")}
+                        </div>
                         <div style={{ color: "#d1d1d1", fontSize: 14 }}>
                           {step}
                         </div>
