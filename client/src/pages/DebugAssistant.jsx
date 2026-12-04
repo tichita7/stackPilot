@@ -9,16 +9,10 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oo
 
 class SafeToolError extends Error {}
 
-const getAuthIdentity = (user) => {
-  if (!user) return null;
-  if (typeof user.uid === "string" && user.uid.length > 0) {
-    return `uid:${user.uid}`;
-  }
-  if (typeof user.email === "string" && user.email.trim().length > 0) {
-    return `email:${user.email.trim()}`;
-  }
-  return "user:anonymous";
-};
+const getAuthUid = (user) =>
+  user && typeof user.uid === "string" && user.uid.trim().length > 0
+    ? user.uid
+    : null;
 
 const DebugAssistant = () => {
   const [user, setUser] = useState(null);
@@ -35,7 +29,8 @@ const DebugAssistant = () => {
   const activeRequestRef = useRef(null);
   const requestCounterRef = useRef(0);
   const authSessionRef = useRef(1);
-  const authIdentityRef = useRef(undefined);
+  const authUidRef = useRef(undefined);
+  const lastContentOwnerUidRef = useRef(undefined);
 
   const F = { fontFamily: "'DM Mono', monospace" };
   const BG = "#252523";
@@ -58,9 +53,11 @@ const DebugAssistant = () => {
   }, []);
 
   useEffect(() => {
+    let isActiveSubscription = true;
     document.title = "StackPilot - Debug Assistant";
     const unsub = onAuthStateChanged(auth, (nextUser) => {
-      const nextIdentity = getAuthIdentity(nextUser);
+      if (!isActiveSubscription || !isMountedRef.current) return;
+      const nextUid = getAuthUid(nextUser);
       const resetForSessionChange = () => {
         authSessionRef.current += 1;
         const active = activeRequestRef.current;
@@ -68,63 +65,83 @@ const DebugAssistant = () => {
           activeRequestRef.current = null;
           active.controller.abort();
         }
+        lastContentOwnerUidRef.current = undefined;
         setLoading(false);
         setResult(null);
         setError(null);
         setActiveTab("overview");
       };
 
-      if (authIdentityRef.current === undefined) {
-        authIdentityRef.current = nextIdentity;
-        if (
+      if (authUidRef.current === undefined) {
+        authUidRef.current = nextUid;
+        const activeMismatch = Boolean(
           activeRequestRef.current &&
-          activeRequestRef.current.authIdentity !== nextIdentity
-        ) {
+            activeRequestRef.current.ownerUid !== nextUid,
+        );
+        const contentMismatch =
+          lastContentOwnerUidRef.current !== undefined &&
+          lastContentOwnerUidRef.current !== nextUid;
+        if (activeMismatch || contentMismatch) {
           resetForSessionChange();
         }
-      } else if (authIdentityRef.current !== nextIdentity) {
-        authIdentityRef.current = nextIdentity;
+      } else if (authUidRef.current !== nextUid) {
+        authUidRef.current = nextUid;
         resetForSessionChange();
       }
       setUser(nextUser);
     });
-    return () => unsub();
+    return () => {
+      isActiveSubscription = false;
+      unsub();
+    };
   }, []);
 
   const handleAnalyze = async (e) => {
     e?.preventDefault();
-    if (!errorLog || !errorLog.trim()) return;
     if (activeRequestRef.current !== null) return;
+
+    if (!errorLog || !errorLog.trim()) {
+      lastContentOwnerUidRef.current = getAuthUid(auth.currentUser);
+      setResult(null);
+      setError("Error description is required.");
+      return;
+    }
+
+    const requestUser = auth.currentUser;
+    const ownerUid = getAuthUid(requestUser);
+    if (!requestUser || !ownerUid) {
+      lastContentOwnerUidRef.current = ownerUid;
+      setResult(null);
+      setError("Authentication required. Please sign in to use this tool.");
+      return;
+    }
 
     const requestId = ++requestCounterRef.current;
     const sessionId = authSessionRef.current;
-    const authIdentity = getAuthIdentity(auth.currentUser);
     const controller = new AbortController();
 
     const isRequestCurrent = () =>
       isMountedRef.current &&
       activeRequestRef.current?.requestId === requestId &&
       authSessionRef.current === sessionId &&
-      !controller.signal.aborted;
+      !controller.signal.aborted &&
+      getAuthUid(auth.currentUser) === ownerUid;
 
     activeRequestRef.current = {
       requestId,
       sessionId,
-      authIdentity,
+      ownerUid,
       controller,
     };
+    lastContentOwnerUidRef.current = ownerUid;
     setLoading(true);
     setError(null);
     setResult(null);
 
     try {
-      if (!auth.currentUser) {
-        throw new SafeToolError("Authentication required. Please sign in to use this tool.");
-      }
-
       let idToken = "";
       try {
-        idToken = await auth.currentUser.getIdToken();
+        idToken = await requestUser.getIdToken();
       } catch {
         if (!isRequestCurrent()) return;
         throw new SafeToolError("Unable to verify your session. Please sign in again.");
@@ -243,10 +260,13 @@ const DebugAssistant = () => {
         throw new SafeToolError("Unable to generate a valid debug analysis. Please try again.");
       }
 
+      if (!isRequestCurrent()) return;
+      lastContentOwnerUidRef.current = ownerUid;
       setResult(data);
       setActiveTab("overview");
     } catch (err) {
       if (!isRequestCurrent()) return;
+      lastContentOwnerUidRef.current = ownerUid;
       setError(
         err instanceof SafeToolError
           ? err.message
@@ -392,6 +412,7 @@ const DebugAssistant = () => {
               <div style={{ flex: 1 }}>
                 <input
                   type="text"
+                  aria-label="Error description"
                   placeholder="Error log string prompt summary (e.g. TypeError: cannot read...)"
                   value={errorLog}
                   onChange={(e) => setErrorLog(e.target.value)}
@@ -412,6 +433,7 @@ const DebugAssistant = () => {
 
               <div>
                 <select
+                  aria-label="Programming language"
                   value={language}
                   onChange={(e) => setLanguage(e.target.value)}
                   style={{
@@ -442,6 +464,7 @@ const DebugAssistant = () => {
 
             <div style={{ position: "relative" }}>
               <textarea
+                aria-label="Code context"
                 placeholder="// Paste the underlying script code context here..."
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
@@ -509,6 +532,7 @@ const DebugAssistant = () => {
           </form>
           {error && (
             <div
+              role="alert"
               style={{ ...F, fontSize: 12, color: CRISIS_RED, marginTop: 16 }}
             >
               Telemetry Fault: {error}

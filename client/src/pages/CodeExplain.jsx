@@ -9,16 +9,10 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oo
 
 class SafeToolError extends Error {}
 
-const getAuthIdentity = (user) => {
-  if (!user) return null;
-  if (typeof user.uid === "string" && user.uid.length > 0) {
-    return `uid:${user.uid}`;
-  }
-  if (typeof user.email === "string" && user.email.trim().length > 0) {
-    return `email:${user.email.trim()}`;
-  }
-  return "user:anonymous";
-};
+const getAuthUid = (user) =>
+  user && typeof user.uid === "string" && user.uid.trim().length > 0
+    ? user.uid
+    : null;
 
 const CodeExplain = () => {
   const [user, setUser] = useState(null);
@@ -34,7 +28,8 @@ const CodeExplain = () => {
   const activeRequestRef = useRef(null);
   const requestCounterRef = useRef(0);
   const authSessionRef = useRef(1);
-  const authIdentityRef = useRef(undefined);
+  const authUidRef = useRef(undefined);
+  const lastContentOwnerUidRef = useRef(undefined);
 
   useLayoutEffect(() => {
     isMountedRef.current = true;
@@ -49,9 +44,11 @@ const CodeExplain = () => {
   }, []);
 
   useEffect(() => {
+    let isActiveSubscription = true;
     document.title = "StackPilot - Code Explain";
     const unsub = onAuthStateChanged(auth, (nextUser) => {
-      const nextIdentity = getAuthIdentity(nextUser);
+      if (!isActiveSubscription || !isMountedRef.current) return;
+      const nextUid = getAuthUid(nextUser);
       const resetForSessionChange = () => {
         authSessionRef.current += 1;
         const active = activeRequestRef.current;
@@ -59,27 +56,35 @@ const CodeExplain = () => {
           activeRequestRef.current = null;
           active.controller.abort();
         }
+        lastContentOwnerUidRef.current = undefined;
         setLoading(false);
         setResult(null);
         setError(null);
         setActiveTab("overview");
       };
 
-      if (authIdentityRef.current === undefined) {
-        authIdentityRef.current = nextIdentity;
-        if (
+      if (authUidRef.current === undefined) {
+        authUidRef.current = nextUid;
+        const activeMismatch = Boolean(
           activeRequestRef.current &&
-          activeRequestRef.current.authIdentity !== nextIdentity
-        ) {
+            activeRequestRef.current.ownerUid !== nextUid,
+        );
+        const contentMismatch =
+          lastContentOwnerUidRef.current !== undefined &&
+          lastContentOwnerUidRef.current !== nextUid;
+        if (activeMismatch || contentMismatch) {
           resetForSessionChange();
         }
-      } else if (authIdentityRef.current !== nextIdentity) {
-        authIdentityRef.current = nextIdentity;
+      } else if (authUidRef.current !== nextUid) {
+        authUidRef.current = nextUid;
         resetForSessionChange();
       }
       setUser(nextUser);
     });
-    return () => unsub();
+    return () => {
+      isActiveSubscription = false;
+      unsub();
+    };
   }, []);
 
   const F = { fontFamily: "'DM Mono', monospace" };
@@ -93,38 +98,50 @@ const CodeExplain = () => {
 
   const handleAnalyze = async (e) => {
     e?.preventDefault();
-    if (!code || !code.trim()) return;
     if (activeRequestRef.current !== null) return;
+
+    if (!code || !code.trim()) {
+      lastContentOwnerUidRef.current = getAuthUid(auth.currentUser);
+      setResult(null);
+      setError("Source code is required.");
+      return;
+    }
+
+    const requestUser = auth.currentUser;
+    const ownerUid = getAuthUid(requestUser);
+    if (!requestUser || !ownerUid) {
+      lastContentOwnerUidRef.current = ownerUid;
+      setResult(null);
+      setError("Authentication required. Please sign in to use this tool.");
+      return;
+    }
 
     const requestId = ++requestCounterRef.current;
     const sessionId = authSessionRef.current;
-    const authIdentity = getAuthIdentity(auth.currentUser);
     const controller = new AbortController();
 
     const isRequestCurrent = () =>
       isMountedRef.current &&
       activeRequestRef.current?.requestId === requestId &&
       authSessionRef.current === sessionId &&
-      !controller.signal.aborted;
+      !controller.signal.aborted &&
+      getAuthUid(auth.currentUser) === ownerUid;
 
     activeRequestRef.current = {
       requestId,
       sessionId,
-      authIdentity,
+      ownerUid,
       controller,
     };
+    lastContentOwnerUidRef.current = ownerUid;
     setLoading(true);
     setError(null);
     setResult(null);
 
     try {
-      if (!auth.currentUser) {
-        throw new SafeToolError("Authentication required. Please sign in to use this tool.");
-      }
-
       let idToken = "";
       try {
-        idToken = await auth.currentUser.getIdToken();
+        idToken = await requestUser.getIdToken();
       } catch {
         if (!isRequestCurrent()) return;
         throw new SafeToolError("Unable to verify your session. Please sign in again.");
@@ -238,10 +255,13 @@ const CodeExplain = () => {
         throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
       }
 
+      if (!isRequestCurrent()) return;
+      lastContentOwnerUidRef.current = ownerUid;
       setResult(data);
       setActiveTab("overview");
     } catch (err) {
       if (!isRequestCurrent()) return;
+      lastContentOwnerUidRef.current = ownerUid;
       setError(
         err instanceof SafeToolError
           ? err.message
@@ -389,6 +409,7 @@ const CodeExplain = () => {
             {/* Language Dropdown */}
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
               <select
+                aria-label="Programming language"
                 value={language}
                 onChange={(e) => setLanguage(e.target.value)}
                 style={{
@@ -424,6 +445,7 @@ const CodeExplain = () => {
             {/* Code Textarea */}
             <div style={{ position: "relative" }}>
               <textarea
+                aria-label="Source code"
                 placeholder="// Paste your raw code here..."
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
@@ -490,6 +512,7 @@ const CodeExplain = () => {
           </form>
           {error && (
             <div
+              role="alert"
               style={{ ...F, fontSize: 12, color: "#ff5f57", marginTop: 16 }}
             >
               Error: {error}
@@ -593,7 +616,7 @@ const CodeExplain = () => {
                             fontWeight: 800,
                           }}
                         >
-                          0{idx + 1}
+                          {String(idx + 1).padStart(2, "0")}
                         </div>
                         <div
                           style={{

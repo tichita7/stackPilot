@@ -437,18 +437,23 @@ describe("CodeExplain", () => {
   );
 
   // CE-04
-  it("blocks empty required code on user click and direct form submit without auth or fetch calls", async () => {
+  it("blocks empty required code on user click and announces validation error on direct submit without auth or fetch calls", async () => {
     const user = userEvent.setup();
     const { syntheticUser } = renderAuthenticatedCodeExplain();
 
     const submitButton = screen.getByRole("button", { name: IDLE_SUBMIT_LABEL });
     await user.click(submitButton);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
-    const codeArea = screen.getByPlaceholderText(CODE_PLACEHOLDER);
+    const codeArea = screen.getByRole("textbox", { name: "Source code" });
+    expect(codeArea).toBeRequired();
     const form = codeArea.closest("form");
     expect(form).not.toBeNull();
     fireEvent.submit(form);
 
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Error: Source code is required.",
+    );
     expect(syntheticUser.getIdToken).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(submitButton).toBeEnabled();
@@ -459,12 +464,15 @@ describe("CodeExplain", () => {
   });
 
   // CE-05
-  it("skips getIdToken and fetch calls on whitespace-only code without entering loading state", async () => {
+  it("shows validation alert and skips getIdToken and fetch calls on whitespace-only code without entering loading state", async () => {
     const user = userEvent.setup();
     const { syntheticUser } = renderAuthenticatedCodeExplain();
 
     await fillAndSubmitCode(user, "   \t\n  ");
 
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Error: Source code is required.",
+    );
     expect(syntheticUser.getIdToken).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(
@@ -1217,11 +1225,17 @@ describe("CodeExplain", () => {
       act(() => {
         fireEvent.submit(form);
       });
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Error: Source code is required.",
+      );
       await user.type(screen.getByPlaceholderText(CODE_PLACEHOLDER), "   \t ");
       act(() => {
         fireEvent.submit(form);
       });
 
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Error: Source code is required.",
+      );
       expect(syntheticUser.getIdToken).not.toHaveBeenCalled();
       expect(fetchMock).not.toHaveBeenCalled();
       expect(submitBtn).toBeEnabled();
@@ -1230,8 +1244,119 @@ describe("CodeExplain", () => {
       expect(
         await screen.findByText("Succeeded after validation."),
       ).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       expect(syntheticUser.getIdToken).toHaveBeenCalledTimes(1);
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears stale result on blank or whitespace submission without auth/fetch calls and recovers on valid retry", async () => {
+      const user = userEvent.setup();
+      const { syntheticUser } = renderAuthenticatedCodeExplain();
+
+      enqueueJsonResponse(
+        createValidExplainPayload({ summary: "Initial stale explain summary." }),
+      );
+      await fillAndSubmitCode(user, "const initial = 1;");
+      expect(
+        await screen.findByText("Initial stale explain summary."),
+      ).toBeInTheDocument();
+
+      await fillAndSubmitCode(user, "   \n\t ");
+      expect(
+        screen.queryByText("Initial stale explain summary."),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Error: Source code is required.",
+      );
+      expect(syntheticUser.getIdToken).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      enqueueJsonResponse(
+        createValidExplainPayload({ summary: "Recovered explain summary." }),
+      );
+      await fillAndSubmitCode(user, "const recovered = 2;");
+      expect(
+        await screen.findByText("Recovered explain summary."),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("ignores empty or whitespace submission during an active request without clearing pending state or showing validation alert", async () => {
+      const user = userEvent.setup();
+      const fetchDeferred = createDeferred(
+        new Response(JSON.stringify(createValidExplainPayload()), {
+          status: 200,
+        }),
+      );
+      renderAuthenticatedCodeExplain();
+
+      enqueueDeferredFetch(fetchDeferred);
+      await fillAndSubmitCode(user, "const active = true;");
+
+      const loadingButton = screen.getByRole("button", {
+        name: LOADING_SUBMIT_LABEL,
+      });
+      const form = loadingButton.closest("form");
+      await user.clear(screen.getByRole("textbox", { name: "Source code" }));
+      await user.type(
+        screen.getByRole("textbox", { name: "Source code" }),
+        "   ",
+      );
+
+      act(() => {
+        fireEvent.submit(form);
+      });
+
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: LOADING_SUBMIT_LABEL }),
+      ).toBeDisabled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        fetchDeferred.resolve(
+          new Response(
+            JSON.stringify(
+              createValidExplainPayload({ summary: "Pending finished intact." }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await fetchDeferred.promise;
+      });
+      expect(
+        await screen.findByText("Pending finished intact."),
+      ).toBeInTheDocument();
+    });
+
+    it("exposes accessible control names and announces validation and API errors with role='alert'", async () => {
+      const user = userEvent.setup();
+      renderAuthenticatedCodeExplain();
+
+      const languageSelect = screen.getByRole("combobox", {
+        name: "Programming language",
+      });
+      const codeField = screen.getByRole("textbox", {
+        name: "Source code",
+      });
+
+      expect(languageSelect).toBeInTheDocument();
+      expect(codeField).toBeRequired();
+
+      fireEvent.submit(codeField.closest("form"));
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Error: Source code is required.",
+      );
+
+      enqueueJsonResponse({ detail: "Upstream error" }, 500);
+      await user.selectOptions(languageSelect, "Python");
+      await user.type(codeField, "print(1)");
+      await user.click(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Error: Code explanation service temporarily unavailable.",
+      );
     });
   });
 
@@ -2163,6 +2288,239 @@ describe("CodeExplain", () => {
       expect(strictUnsubSpies.length).toBeGreaterThanOrEqual(2);
       strictUnsubSpies.forEach((spy) => expect(spy).toHaveBeenCalledTimes(1));
     });
+
+    it("blocks fetch dispatch and stale updates when live auth.currentUser UID drifts during pending token or fetch before observer fires", async () => {
+      const user = userEvent.setup();
+      const tokenDeferred = createDeferred("stale-ce-drift-token");
+      const userA = createSyntheticUser({
+        uid: "uid-ce-live-drift-a",
+        getIdToken: vi.fn(() => tokenDeferred.promise),
+      });
+      const userB = createSyntheticUser({ uid: "uid-ce-live-drift-b" });
+
+      initialObserverUser = userA;
+      auth.currentUser = userA;
+      renderCodeExplain();
+
+      await fillAndSubmitCode(user, "const driftToken = true;");
+      auth.currentUser = userB;
+
+      await act(async () => {
+        tokenDeferred.resolve("token-for-a-after-drift");
+        await tokenDeferred.promise;
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+
+      const fetchDeferred = createDeferred(
+        new Response(JSON.stringify(createValidExplainPayload()), {
+          status: 200,
+        }),
+      );
+      userA.getIdToken = vi.fn().mockResolvedValue("token-ce-drift-fetch");
+      auth.currentUser = userA;
+      enqueueDeferredFetch(fetchDeferred);
+
+      await fillAndSubmitCode(user, "const driftFetch = true;");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      auth.currentUser = userB;
+
+      await act(async () => {
+        fetchDeferred.resolve(
+          new Response(
+            JSON.stringify(
+              createValidExplainPayload({ summary: "Leaked after UID drift" }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await fetchDeferred.promise;
+      });
+
+      expect(
+        screen.queryByText("Leaked after UID drift"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("ignores obsolete onAuthStateChanged callbacks after unmount or remount cleanup", async () => {
+      const user = userEvent.setup();
+      const recordedCallbacks = [];
+      const userA = createSyntheticUser({
+        uid: "uid-ce-obs-a",
+        displayName: "Grace Obsolete",
+      });
+      const userB = createSyntheticUser({
+        uid: "uid-ce-obs-b",
+        displayName: "Bob Attacker",
+      });
+
+      mockOnAuthStateChanged.mockImplementation((_authObj, cb) => {
+        recordedCallbacks.push(cb);
+        cb(userA);
+        return vi.fn();
+      });
+
+      initialObserverUser = userA;
+      auth.currentUser = userA;
+      const mount1 = renderCodeExplain();
+      mount1.unmount();
+
+      const obsoleteCallback = recordedCallbacks[0];
+      expect(typeof obsoleteCallback).toBe("function");
+
+      act(() => {
+        obsoleteCallback(userB);
+      });
+
+      const mount2 = render(
+        <StrictMode>
+          <CodeExplainHarness />
+        </StrictMode>,
+      );
+
+      enqueueJsonResponse(
+        createValidExplainPayload({ summary: "Active mount explain result." }),
+      );
+      await fillAndSubmitCode(user, "const activeMount = 1;");
+      expect(
+        await screen.findByText("Active mount explain result."),
+      ).toBeInTheDocument();
+
+      const earlierStrictCb = recordedCallbacks[1];
+      act(() => {
+        earlierStrictCb(userB);
+        earlierStrictCb(null);
+      });
+
+      expect(
+        screen.getByText("Active mount explain result."),
+      ).toBeInTheDocument();
+      mount2.unmount();
+    });
+
+    it("clears prior pre-observer result and cancels active requests when delayed initial observer delivers mismatched UID or null", async () => {
+      const user = userEvent.setup();
+      let delayedCb = null;
+      mockOnAuthStateChanged.mockImplementationOnce((_authObj, cb) => {
+        delayedCb = cb;
+        return vi.fn();
+      });
+
+      const userA = createSyntheticUser({ uid: "uid-ce-preobs-a" });
+      const userB = createSyntheticUser({ uid: "uid-ce-preobs-b" });
+      auth.currentUser = userA;
+      const firstMount = renderCodeExplain();
+
+      enqueueJsonResponse(
+        createValidExplainPayload({ summary: "Pre-observer User A summary." }),
+      );
+      await fillAndSubmitCode(user, "const preObserver = 1;");
+      expect(
+        await screen.findByText("Pre-observer User A summary."),
+      ).toBeInTheDocument();
+
+      act(() => {
+        auth.currentUser = userB;
+        delayedCb(userB);
+      });
+      expect(
+        screen.queryByText("Pre-observer User A summary."),
+      ).not.toBeInTheDocument();
+      firstMount.unmount();
+
+      let secondDelayedCb = null;
+      mockOnAuthStateChanged.mockImplementationOnce((_authObj, cb) => {
+        secondDelayedCb = cb;
+        return vi.fn();
+      });
+      auth.currentUser = userA;
+      renderCodeExplain();
+      const pendingFetch = createDeferred(
+        new Response(JSON.stringify(createValidExplainPayload()), {
+          status: 200,
+        }),
+      );
+      enqueueDeferredFetch(pendingFetch);
+
+      await fillAndSubmitCode(user, "const pendingBeforeNull = 1;");
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+      const activeSignal = fetchMock.mock.calls[1][1].signal;
+      expect(activeSignal.aborted).toBe(false);
+
+      act(() => {
+        auth.currentUser = null;
+        secondDelayedCb(null);
+      });
+      expect(activeSignal.aborted).toBe(true);
+    });
+
+    it("rejects users missing Firebase UID despite shared email or anonymous fields and isolates distinct UIDs sharing an email", async () => {
+      const user = userEvent.setup();
+      const noUidUser = {
+        displayName: "No UID",
+        email: "shared@example.test",
+        getIdToken: vi.fn().mockResolvedValue("unused-token"),
+      };
+      initialObserverUser = noUidUser;
+      auth.currentUser = noUidUser;
+      const { unmount } = renderCodeExplain();
+
+      await fillAndSubmitCode(user, "const missingUid = 1;");
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Error: Authentication required. Please sign in to use this tool.",
+      );
+      expect(noUidUser.getIdToken).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      unmount();
+
+      const userA = createSyntheticUser({
+        uid: "uid-ce-shared-email-1",
+        email: "shared@example.test",
+      });
+      const userB = createSyntheticUser({
+        uid: "uid-ce-shared-email-2",
+        email: "shared@example.test",
+      });
+      initialObserverUser = userA;
+      auth.currentUser = userA;
+      renderCodeExplain();
+
+      const fetchDeferred = createDeferred(
+        new Response(JSON.stringify(createValidExplainPayload()), {
+          status: 200,
+        }),
+      );
+      enqueueDeferredFetch(fetchDeferred);
+      await fillAndSubmitCode(user, "const sharedEmailIso = 1;");
+      const signalA = fetchMock.mock.calls[0][1].signal;
+      expect(signalA.aborted).toBe(false);
+
+      emitAuthUser(userB);
+      expect(signalA.aborted).toBe(true);
+
+      await act(async () => {
+        fetchDeferred.resolve(
+          new Response(
+            JSON.stringify(
+              createValidExplainPayload({
+                summary: "Shared email stale leak.",
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await fetchDeferred.promise;
+      });
+      expect(
+        screen.queryByText("Shared email stale leak."),
+      ).not.toBeInTheDocument();
+    });
   });
 
   // CE-22
@@ -2540,26 +2898,30 @@ describe("CodeExplain", () => {
     await user.click(screen.getByRole("button", { name: "Improvements" }));
     expect(screen.getByText("Refactoring Suggestions")).toBeInTheDocument();
 
-    // Part B: 10+ breakdown items render in supplied order without enforcing "010" defect
-    const tenSteps = Array.from(
-      { length: 10 },
+    // Part B: 11+ breakdown items render exact two-digit padded step numbers (01..11, not "010"/"011")
+    const elevenSteps = Array.from(
+      { length: 11 },
       (_, idx) => `Ordered step item ${idx + 1}`,
     );
     enqueueJsonResponse(
       createValidExplainPayload({
-        summary: "Ten-step algorithm",
-        breakdown: tenSteps,
+        summary: "Eleven-step algorithm",
+        breakdown: elevenSteps,
       }),
     );
-    await fillAndSubmitCode(user, "const steps = 10;");
+    await fillAndSubmitCode(user, "const steps = 11;");
 
-    expect(await screen.findByText("Ten-step algorithm")).toBeInTheDocument();
+    expect(await screen.findByText("Eleven-step algorithm")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Step-by-Step" }));
     expect(screen.getByText("01")).toBeInTheDocument();
     expect(screen.getByText("09")).toBeInTheDocument();
+    expect(screen.getByText("10")).toBeInTheDocument();
+    expect(screen.getByText("11")).toBeInTheDocument();
+    expect(screen.queryByText("010")).not.toBeInTheDocument();
+    expect(screen.queryByText("011")).not.toBeInTheDocument();
 
     const stepElements = screen.getAllByText(/Ordered step item \d+/);
-    expect(stepElements.map((el) => el.textContent)).toEqual(tenSteps);
+    expect(stepElements.map((el) => el.textContent)).toEqual(elevenSteps);
   });
 
   // CE-29

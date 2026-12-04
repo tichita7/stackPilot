@@ -447,18 +447,25 @@ describe("DebugAssistant", () => {
   );
 
   // DA-04
-  it("blocks empty required input on user click and direct form submit without auth or network calls", async () => {
+  it("blocks empty required input on user click and announces validation error on direct submit without auth or network calls", async () => {
     const user = userEvent.setup();
     const { syntheticUser } = renderAuthenticatedDebugAssistant();
 
     const submitButton = screen.getByRole("button", { name: IDLE_SUBMIT_LABEL });
     await user.click(submitButton);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
-    const errorInput = screen.getByPlaceholderText(ERROR_PLACEHOLDER);
+    const errorInput = screen.getByRole("textbox", {
+      name: "Error description",
+    });
+    expect(errorInput).toBeRequired();
     const form = errorInput.closest("form");
     expect(form).not.toBeNull();
     fireEvent.submit(form);
 
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Telemetry Fault: Error description is required.",
+    );
     expect(syntheticUser.getIdToken).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(submitButton).toBeEnabled();
@@ -471,12 +478,15 @@ describe("DebugAssistant", () => {
   });
 
   // DA-05
-  it("skips getIdToken and fetch calls on whitespace-only error input without entering loading state", async () => {
+  it("shows validation alert and skips getIdToken and fetch calls on whitespace-only error input without entering loading state", async () => {
     const user = userEvent.setup();
     const { syntheticUser } = renderAuthenticatedDebugAssistant();
 
     await fillAndSubmitError(user, "   \t\n  ");
 
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Telemetry Fault: Error description is required.",
+    );
     expect(syntheticUser.getIdToken).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(
@@ -1259,11 +1269,17 @@ describe("DebugAssistant", () => {
       act(() => {
         fireEvent.submit(form);
       });
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Telemetry Fault: Error description is required.",
+      );
       await user.type(screen.getByPlaceholderText(ERROR_PLACEHOLDER), "   \t ");
       act(() => {
         fireEvent.submit(form);
       });
 
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Telemetry Fault: Error description is required.",
+      );
       expect(syntheticUser.getIdToken).not.toHaveBeenCalled();
       expect(fetchMock).not.toHaveBeenCalled();
       expect(submitBtn).toBeEnabled();
@@ -1272,8 +1288,124 @@ describe("DebugAssistant", () => {
       expect(
         await screen.findByText("Succeeded after validation."),
       ).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       expect(syntheticUser.getIdToken).toHaveBeenCalledTimes(1);
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears stale result on blank or whitespace submission without auth/fetch calls and recovers on valid retry", async () => {
+      const user = userEvent.setup();
+      const { syntheticUser } = renderAuthenticatedDebugAssistant();
+
+      enqueueJsonResponse(
+        createValidDebugPayload({ rootCause: "Initial stale root cause." }),
+      );
+      await fillAndSubmitError(user, "Initial valid error");
+      expect(
+        await screen.findByText("Initial stale root cause."),
+      ).toBeInTheDocument();
+
+      await fillAndSubmitError(user, "   \n\t ");
+      expect(
+        screen.queryByText("Initial stale root cause."),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Telemetry Fault: Error description is required.",
+      );
+      expect(syntheticUser.getIdToken).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      enqueueJsonResponse(
+        createValidDebugPayload({ rootCause: "Recovered valid root cause." }),
+      );
+      await fillAndSubmitError(user, "Recovered valid error");
+      expect(
+        await screen.findByText("Recovered valid root cause."),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("ignores empty or whitespace submission during an active request without clearing pending state or showing validation alert", async () => {
+      const user = userEvent.setup();
+      const fetchDeferred = createDeferred(
+        new Response(JSON.stringify(createValidDebugPayload()), { status: 200 }),
+      );
+      renderAuthenticatedDebugAssistant();
+
+      enqueueDeferredFetch(fetchDeferred);
+      await fillAndSubmitError(user, "Active request error");
+
+      const loadingButton = screen.getByRole("button", {
+        name: LOADING_SUBMIT_LABEL,
+      });
+      const form = loadingButton.closest("form");
+      await user.clear(
+        screen.getByRole("textbox", { name: "Error description" }),
+      );
+      await user.type(
+        screen.getByRole("textbox", { name: "Error description" }),
+        "   ",
+      );
+
+      act(() => {
+        fireEvent.submit(form);
+      });
+
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: LOADING_SUBMIT_LABEL }),
+      ).toBeDisabled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        fetchDeferred.resolve(
+          new Response(
+            JSON.stringify(
+              createValidDebugPayload({ rootCause: "Pending finished intact." }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await fetchDeferred.promise;
+      });
+      expect(
+        await screen.findByText("Pending finished intact."),
+      ).toBeInTheDocument();
+    });
+
+    it("exposes accessible control names and announces validation and API errors with role='alert'", async () => {
+      const user = userEvent.setup();
+      renderAuthenticatedDebugAssistant();
+
+      const errorField = screen.getByRole("textbox", {
+        name: "Error description",
+      });
+      const languageSelect = screen.getByRole("combobox", {
+        name: "Programming language",
+      });
+      const codeField = screen.getByRole("textbox", {
+        name: "Code context",
+      });
+
+      expect(errorField).toBeRequired();
+      expect(languageSelect).toBeInTheDocument();
+      expect(codeField).not.toBeRequired();
+
+      fireEvent.submit(errorField.closest("form"));
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Telemetry Fault: Error description is required.",
+      );
+
+      enqueueJsonResponse({ detail: "Upstream error" }, 500);
+      await user.selectOptions(languageSelect, "TypeScript");
+      await user.type(codeField, "const x: number = 1;");
+      await user.type(errorField, "TypeError: invalid access");
+      await user.click(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Telemetry Fault: Debug analysis service temporarily unavailable.",
+      );
     });
   });
 
@@ -2223,6 +2355,240 @@ describe("DebugAssistant", () => {
       strictMount.unmount();
       expect(strictUnsubSpies.length).toBeGreaterThanOrEqual(2);
       strictUnsubSpies.forEach((spy) => expect(spy).toHaveBeenCalledTimes(1));
+    });
+
+    it("blocks fetch dispatch and stale updates when live auth.currentUser UID drifts during pending token or fetch before observer fires", async () => {
+      const user = userEvent.setup();
+      const tokenDeferred = createDeferred("stale-drift-token");
+      const userA = createSyntheticUser({
+        uid: "uid-live-drift-a",
+        getIdToken: vi.fn(() => tokenDeferred.promise),
+      });
+      const userB = createSyntheticUser({ uid: "uid-live-drift-b" });
+
+      initialObserverUser = userA;
+      auth.currentUser = userA;
+      renderDebugAssistant();
+
+      // Drift live auth.currentUser during pending getIdToken without firing observer
+      await fillAndSubmitError(user, "Token drift check");
+      auth.currentUser = userB;
+
+      await act(async () => {
+        tokenDeferred.resolve("token-for-a-after-drift");
+        await tokenDeferred.promise;
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: IDLE_SUBMIT_LABEL }),
+      ).toBeEnabled();
+
+      // Now drift live auth.currentUser during pending fetch without firing observer
+      const fetchDeferred = createDeferred(
+        new Response(JSON.stringify(createValidDebugPayload()), { status: 200 }),
+      );
+      userA.getIdToken = vi.fn().mockResolvedValue("token-drift-fetch");
+      auth.currentUser = userA;
+      enqueueDeferredFetch(fetchDeferred);
+
+      await fillAndSubmitError(user, "Fetch drift check");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      auth.currentUser = userB;
+
+      await act(async () => {
+        fetchDeferred.resolve(
+          new Response(
+            JSON.stringify(
+              createValidDebugPayload({ rootCause: "Leaked after UID drift" }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await fetchDeferred.promise;
+      });
+
+      expect(
+        screen.queryByText("Leaked after UID drift"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("ignores obsolete onAuthStateChanged callbacks after unmount or remount cleanup", async () => {
+      const user = userEvent.setup();
+      const recordedCallbacks = [];
+      const userA = createSyntheticUser({
+        uid: "uid-obs-a",
+        displayName: "Alice Obsolete",
+      });
+      const userB = createSyntheticUser({
+        uid: "uid-obs-b",
+        displayName: "Bob Attacker",
+      });
+
+      mockOnAuthStateChanged.mockImplementation((_authObj, cb) => {
+        recordedCallbacks.push(cb);
+        cb(userA);
+        return vi.fn();
+      });
+
+      initialObserverUser = userA;
+      auth.currentUser = userA;
+      const mount1 = renderDebugAssistant();
+      mount1.unmount();
+
+      const obsoleteCallback = recordedCallbacks[0];
+      expect(typeof obsoleteCallback).toBe("function");
+
+      // Invoke obsolete callback after unmount -> must remain inert
+      act(() => {
+        obsoleteCallback(userB);
+      });
+
+      // StrictMode remount scenario: cleanup obsoletes earlier callback
+      const mount2 = render(
+        <StrictMode>
+          <DebugAssistantHarness />
+        </StrictMode>,
+      );
+
+      enqueueJsonResponse(
+        createValidDebugPayload({ rootCause: "Active mount result." }),
+      );
+      await fillAndSubmitError(user, "Verify active mount");
+      expect(
+        await screen.findByText("Active mount result."),
+      ).toBeInTheDocument();
+
+      // Call earlier unsubscribed StrictMode callback with different user/null
+      const earlierStrictCb = recordedCallbacks[1];
+      act(() => {
+        earlierStrictCb(userB);
+        earlierStrictCb(null);
+      });
+
+      // Active mount result and user remain intact
+      expect(screen.getByText("Active mount result.")).toBeInTheDocument();
+      mount2.unmount();
+    });
+
+    it("clears prior pre-observer result and cancels active requests when delayed initial observer delivers mismatched UID or null", async () => {
+      const user = userEvent.setup();
+      let delayedCb = null;
+      mockOnAuthStateChanged.mockImplementationOnce((_authObj, cb) => {
+        delayedCb = cb;
+        return vi.fn();
+      });
+
+      const userA = createSyntheticUser({ uid: "uid-preobs-a" });
+      const userB = createSyntheticUser({ uid: "uid-preobs-b" });
+      auth.currentUser = userA;
+      const firstMount = renderDebugAssistant();
+
+      enqueueJsonResponse(
+        createValidDebugPayload({ rootCause: "Pre-observer User A result." }),
+      );
+      await fillAndSubmitError(user, "Completed before initial observer");
+      expect(
+        await screen.findByText("Pre-observer User A result."),
+      ).toBeInTheDocument();
+
+      // Delayed initial observer arrives with mismatched UID -> must clear pre-observer result
+      act(() => {
+        auth.currentUser = userB;
+        delayedCb(userB);
+      });
+      expect(
+        screen.queryByText("Pre-observer User A result."),
+      ).not.toBeInTheDocument();
+      firstMount.unmount();
+
+      // Verify delayed initial observer delivering null also cancels an active pre-observer request
+      let secondDelayedCb = null;
+      mockOnAuthStateChanged.mockImplementationOnce((_authObj, cb) => {
+        secondDelayedCb = cb;
+        return vi.fn();
+      });
+      auth.currentUser = userA;
+      renderDebugAssistant();
+      const pendingFetch = createDeferred(
+        new Response(JSON.stringify(createValidDebugPayload()), { status: 200 }),
+      );
+      enqueueDeferredFetch(pendingFetch);
+
+      await fillAndSubmitError(user, "Pending before delayed null");
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+      const activeSignal = fetchMock.mock.calls[1][1].signal;
+      expect(activeSignal.aborted).toBe(false);
+
+      act(() => {
+        auth.currentUser = null;
+        secondDelayedCb(null);
+      });
+      expect(activeSignal.aborted).toBe(true);
+    });
+
+    it("rejects users missing Firebase UID despite shared email or anonymous fields and isolates distinct UIDs sharing an email", async () => {
+      const user = userEvent.setup();
+      const noUidUser = {
+        displayName: "No UID",
+        email: "shared@example.test",
+        getIdToken: vi.fn().mockResolvedValue("unused-token"),
+      };
+      initialObserverUser = noUidUser;
+      auth.currentUser = noUidUser;
+      const { unmount } = renderDebugAssistant();
+
+      await fillAndSubmitError(user, "Missing UID submission");
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Telemetry Fault: Authentication required. Please sign in to use this tool.",
+      );
+      expect(noUidUser.getIdToken).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      unmount();
+
+      // Two distinct UIDs sharing the exact same email must still isolate requests
+      const userA = createSyntheticUser({
+        uid: "uid-shared-email-1",
+        email: "shared@example.test",
+      });
+      const userB = createSyntheticUser({
+        uid: "uid-shared-email-2",
+        email: "shared@example.test",
+      });
+      initialObserverUser = userA;
+      auth.currentUser = userA;
+      renderDebugAssistant();
+
+      const fetchDeferred = createDeferred(
+        new Response(JSON.stringify(createValidDebugPayload()), { status: 200 }),
+      );
+      enqueueDeferredFetch(fetchDeferred);
+      await fillAndSubmitError(user, "Shared email UID isolation");
+      const signalA = fetchMock.mock.calls[0][1].signal;
+      expect(signalA.aborted).toBe(false);
+
+      emitAuthUser(userB);
+      expect(signalA.aborted).toBe(true);
+
+      await act(async () => {
+        fetchDeferred.resolve(
+          new Response(
+            JSON.stringify(
+              createValidDebugPayload({
+                rootCause: "Shared email stale leak.",
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await fetchDeferred.promise;
+      });
+      expect(
+        screen.queryByText("Shared email stale leak."),
+      ).not.toBeInTheDocument();
     });
   });
 
