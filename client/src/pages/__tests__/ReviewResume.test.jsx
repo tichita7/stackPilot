@@ -822,4 +822,20 @@ describe("ReviewResume", () => {
     });
     expect(screen.getByText("Home Destination")).toBeInTheDocument();
   });
+
+  it("displays safe backend PDF limit, rate limit, and concurrency messages on 400, 413, 429, and 503", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedReviewResume();
+
+    for (const [status, detail] of [
+      [400, "PDF document exceeds the maximum allowed page limit."],
+      [413, "PDF file exceeds the maximum allowed size."],
+      [429, "Rate limit exceeded. Please wait a moment and try again."],
+      [503, "Service is currently busy handling AI requests. Please try again shortly."],
+    ]) {
+      enqueueJsonResponse({ detail }, status);
+      await selectPdfAndSubmit(user, createPdfFile("resume.pdf"));
+      expect(await screen.findByRole("alert")).toHaveTextContent(detail);
+    }
+  });
 });

@@ -3068,4 +3068,19 @@ describe("CodeExplain", () => {
     });
     expect(screen.getByText("Home Destination")).toBeInTheDocument();
   });
+
+  it("displays safe backend resource limit, rate limit, and concurrency messages on 413, 429, and 503", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedCodeExplain();
+
+    for (const [status, detail] of [
+      [413, "Source code exceeds the maximum allowed length."],
+      [429, "Rate limit exceeded. Please wait a moment and try again."],
+      [503, "Service is currently busy handling AI requests. Please try again shortly."],
+    ]) {
+      enqueueJsonResponse({ detail }, status);
+      await fillAndSubmitCode(user, "const ok = true;");
+      expect(await screen.findByText(`Error: ${detail}`)).toBeInTheDocument();
+    }
+  });
 });

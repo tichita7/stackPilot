@@ -3148,4 +3148,21 @@ describe("DebugAssistant", () => {
     });
     expect(screen.getByText("Home Destination")).toBeInTheDocument();
   });
+
+  it("displays safe backend resource limit, rate limit, and concurrency messages on 413, 429, and 503", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedDebugAssistant();
+
+    for (const [status, detail] of [
+      [413, "Error description exceeds the maximum allowed length."],
+      [429, "Rate limit exceeded. Please wait a moment and try again."],
+      [503, "Service is currently busy handling AI requests. Please try again shortly."],
+    ]) {
+      enqueueJsonResponse({ detail }, status);
+      await fillAndSubmitError(user, "Runtime failure context");
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        `Telemetry Fault: ${detail}`,
+      );
+    }
+  });
 });

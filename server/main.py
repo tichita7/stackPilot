@@ -1,7 +1,10 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Header
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Optional
+from collections import deque
+from contextlib import contextmanager
 from groq import Groq
 from dotenv import load_dotenv
 from pypdf import PdfReader, errors as pypdf_errors
@@ -16,6 +19,7 @@ import json
 import requests
 import base64
 import re
+import threading
 import psycopg2
 import time
 import math
@@ -23,17 +27,104 @@ from github_service import fetch_repository_context, parse_github_url
 
 load_dotenv()
 
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        parsed = int(raw.strip())
+        return parsed if parsed >= minimum else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _env_float(name: str, default: float, minimum: float = 0.1) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        parsed = float(raw.strip())
+        return parsed if math.isfinite(parsed) and parsed >= minimum else default
+    except (ValueError, TypeError):
+        return default
+
+
+# ── Production Resource Limits ───────────────────────────
+MAX_PDF_UPLOAD_BYTES = _env_int("MAX_PDF_UPLOAD_BYTES", 5 * 1024 * 1024)
+MAX_MULTIPART_OVERHEAD_BYTES = 128 * 1024
+MAX_JSON_BODY_BYTES = _env_int("MAX_JSON_BODY_BYTES", 256 * 1024)
+MAX_PDF_PAGES = _env_int("MAX_PDF_PAGES", 25)
+MAX_PDF_TEXT_CHARS = _env_int("MAX_PDF_TEXT_CHARS", 30000)
+MAX_CODE_CHARS = _env_int("MAX_CODE_CHARS", 30000)
+MAX_ERROR_LOG_CHARS = _env_int("MAX_ERROR_LOG_CHARS", 12000)
+MAX_GOAL_CHARS = _env_int("MAX_GOAL_CHARS", 1000)
+MAX_REPO_URL_CHARS = _env_int("MAX_REPO_URL_CHARS", 500)
+MAX_LANGUAGE_CHARS = _env_int("MAX_LANGUAGE_CHARS", 64)
+MAX_SYNC_FIELD_CHARS = _env_int("MAX_SYNC_FIELD_CHARS", 255)
+GROQ_TIMEOUT_SECONDS = _env_float("GROQ_TIMEOUT_SECONDS", 30.0)
+MAX_CONCURRENT_AI_REQUESTS = _env_int("MAX_CONCURRENT_AI_REQUESTS", 8)
+AI_CONCURRENCY_ACQUIRE_TIMEOUT = _env_float("AI_CONCURRENCY_ACQUIRE_TIMEOUT", 0.25)
+AI_RATE_LIMIT_REQUESTS = _env_int("AI_RATE_LIMIT_REQUESTS", 30, minimum=0)
+AI_RATE_LIMIT_WINDOW_SECONDS = _env_int("AI_RATE_LIMIT_WINDOW_SECONDS", 60)
+MAX_RATE_LIMIT_USERS = 10000
+
+
+def get_allowed_cors_origins() -> list[str]:
+    """Determines permitted CORS origins cleanly based on explicit config and environment."""
+    configured = os.getenv("CORS_ALLOWED_ORIGINS", "")
+    if configured.strip():
+        origins = [
+            o.strip().rstrip("/")
+            for o in configured.split(",")
+            if o.strip().startswith(("http://", "https://"))
+        ]
+        if origins:
+            return origins
+    env_mode = (os.getenv("ENVIRONMENT") or os.getenv("ENV") or os.getenv("APP_ENV") or "").strip().lower()
+    if env_mode == "production":
+        return ["https://stack-pilot-agentic.vercel.app"]
+    return [
+        "http://localhost:5173",
+        "https://stack-pilot-agentic.vercel.app",
+    ]
+
+
 app = FastAPI(title="StackPilot Enterprise API", version="1.3.0")
 
+
+@app.middleware("http")
+async def enforce_request_body_limit(request: Request, call_next):
+    """Rejects oversized Content-Length requests early before buffering payloads."""
+    raw_len = request.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            content_len = int(raw_len)
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+        if content_len < 0:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+        if request.url.path == "/api/review-resume":
+            limit = MAX_PDF_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
+            detail = "PDF file exceeds the maximum allowed size."
+        elif request.method == "POST":
+            limit = MAX_JSON_BODY_BYTES
+            detail = "Request payload exceeds the maximum allowed size."
+        else:
+            limit = None
+            detail = ""
+        if limit is not None and content_len > limit:
+            return JSONResponse(status_code=413, content={"detail": detail})
+    return await call_next(request)
+
+
+# Register CORSMiddleware after HTTP body-limit middleware so it wraps outermost responses cleanly
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "https://stack-pilot-agentic.vercel.app"
-    ],
+    allow_origins=get_allowed_cors_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -77,7 +168,56 @@ def verify_firebase_token(id_token: str) -> str:
         raise HTTPException(status_code=503, detail="Authentication verification temporarily unavailable.")
 
 
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+client = Groq(api_key=os.getenv("GROQ_API_KEY"), timeout=GROQ_TIMEOUT_SECONDS)
+
+ai_concurrency_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_AI_REQUESTS)
+_rate_limit_lock = threading.Lock()
+_rate_limit_buckets: dict[str, deque[float]] = {}
+
+
+def enforce_ai_rate_limit(uid: str) -> None:
+    """In-memory per-process sliding-window rate limiter keyed by verified Firebase UID."""
+    if AI_RATE_LIMIT_REQUESTS <= 0:
+        return
+    now = time.monotonic()
+    cutoff = now - AI_RATE_LIMIT_WINDOW_SECONDS
+    with _rate_limit_lock:
+        if uid not in _rate_limit_buckets and len(_rate_limit_buckets) >= MAX_RATE_LIMIT_USERS:
+            stale_keys = [
+                k for k, dq in _rate_limit_buckets.items()
+                if not dq or dq[-1] <= cutoff
+            ]
+            for k in stale_keys:
+                del _rate_limit_buckets[k]
+            if len(_rate_limit_buckets) >= MAX_RATE_LIMIT_USERS:
+                oldest_key = next(iter(_rate_limit_buckets))
+                del _rate_limit_buckets[oldest_key]
+        bucket = _rate_limit_buckets.setdefault(uid, deque())
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= AI_RATE_LIMIT_REQUESTS:
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded. Please wait a moment and try again.",
+                headers={"Retry-After": str(AI_RATE_LIMIT_WINDOW_SECONDS)},
+            )
+        bucket.append(now)
+
+
+@contextmanager
+def _ai_concurrency_slot():
+    """Bounds concurrent AI processing to prevent worker and upstream resource exhaustion."""
+    acquired = ai_concurrency_semaphore.acquire(timeout=AI_CONCURRENCY_ACQUIRE_TIMEOUT)
+    if not acquired:
+        raise HTTPException(
+            status_code=503,
+            detail="Service is currently busy handling AI requests. Please try again shortly.",
+            headers={"Retry-After": "5"},
+        )
+    try:
+        yield
+    finally:
+        ai_concurrency_semaphore.release()
 
 
 # ── Connection Pool ──────────────────────────────────────
@@ -96,7 +236,18 @@ def init_pool():
 
 
 def get_db():
-    return connection_pool.getconn()
+    if not connection_pool:
+        raise HTTPException(
+            status_code=503,
+            detail="Database temporarily busy. Please try again shortly.",
+        )
+    try:
+        return connection_pool.getconn()
+    except pool.PoolError:
+        raise HTTPException(
+            status_code=503,
+            detail="Database temporarily busy. Please try again shortly.",
+        )
 
 
 def release_db(conn, close: bool = False):
@@ -169,14 +320,14 @@ def init_db():
             else:
                 print("Database schema compatibility: metrics columns absent, using legacy mode.")
         except Exception as schema_err:
-            print("Schema compatibility check notice:", schema_err)
+            print("Schema compatibility check notice:", type(schema_err).__name__)
             HAS_METRICS_COLUMNS = False
 
         cur.close()
         release_db(conn)
         print("Database Infrastructure Successfully Provisioned.")
     except Exception as e:
-        print("Database Provisioning Engine Failure:", e)
+        print("Database Provisioning Engine Failure:", type(e).__name__)
 
 
 init_db()
@@ -219,6 +370,7 @@ def log_session(
 ):
     if not uid:
         return
+    safe_summary = (summary or "").replace("\r", " ").replace("\n", " ")[:200]
     conn = None
     close_conn = False
     try:
@@ -231,12 +383,12 @@ def log_session(
                     INSERT INTO sessions (clerk_id, tool, input_summary, tokens_used, duration_ms, success)
                     VALUES (%s, %s, %s, %s, %s, %s)
                     """,
-                    (uid, tool, summary[:200], tokens, duration_ms, success)
+                    (uid, tool, safe_summary, tokens, duration_ms, success)
                 )
             else:
                 cur.execute(
                     "INSERT INTO sessions (clerk_id, tool, input_summary, tokens_used) VALUES (%s, %s, %s, %s)",
-                    (uid, tool, summary[:200], tokens)
+                    (uid, tool, safe_summary, tokens)
                 )
             conn.commit()
         finally:
@@ -284,7 +436,7 @@ def sync_user(req: UserSyncRequest):
                 VALUES (%s, %s, %s)
                 ON CONFLICT (clerk_id) DO UPDATE
                 SET email = EXCLUDED.email, name = EXCLUDED.name
-            """, (uid, req.email, req.name))
+            """, (uid, (req.email or "")[:MAX_SYNC_FIELD_CHARS], (req.name or "")[:MAX_SYNC_FIELD_CHARS]))
             conn.commit()
         finally:
             try:
@@ -706,6 +858,14 @@ def debug(req: DebugRequest):
 
     if not isinstance(req.error, str) or not req.error.strip():
         raise HTTPException(status_code=400, detail="Error description is required.")
+    if len(req.error) > MAX_ERROR_LOG_CHARS:
+        raise HTTPException(status_code=413, detail="Error description exceeds the maximum allowed length.")
+    if isinstance(req.code, str) and len(req.code) > MAX_CODE_CHARS:
+        raise HTTPException(status_code=413, detail="Source code exceeds the maximum allowed length.")
+    if isinstance(req.language, str) and len(req.language) > MAX_LANGUAGE_CHARS:
+        raise HTTPException(status_code=400, detail="Invalid language specification.")
+
+    enforce_ai_rate_limit(uid)
 
     start_time = time.perf_counter()
     outcome_success = False
@@ -723,19 +883,21 @@ def debug(req: DebugRequest):
 Rules: Return ONLY JSON. confidence = 0-100. fixedCode = compilable code only. No markdown fences."""
         }
         user_content = f"Language: {req.language}\nError:\n{req.error}\nCode:\n{req.code}"
-        try:
-            response = client.chat.completions.create(
-                model="openai/gpt-oss-20b",
-                messages=[system_message, {"role": "user", "content": user_content}]
-            )
-        except HTTPException:
-            raise
-        except Exception as upstream_err:
-            print("Debug Assistant Groq Upstream Error:", type(upstream_err).__name__)
-            raise HTTPException(
-                status_code=500,
-                detail="Debug analysis service temporarily unavailable."
-            )
+        with _ai_concurrency_slot():
+            try:
+                response = client.chat.completions.create(
+                    model="openai/gpt-oss-20b",
+                    messages=[system_message, {"role": "user", "content": user_content}],
+                    timeout=GROQ_TIMEOUT_SECONDS,
+                )
+            except HTTPException:
+                raise
+            except Exception as upstream_err:
+                print("Debug Assistant Groq Upstream Error:", type(upstream_err).__name__)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Debug analysis service temporarily unavailable."
+                )
 
         choices = getattr(response, "choices", None)
         if not choices or not isinstance(choices, list) or len(choices) == 0:
@@ -804,6 +966,12 @@ def explain(req: CodeRequest):
 
     if not isinstance(req.code, str) or not req.code.strip():
         raise HTTPException(status_code=400, detail="Source code is required.")
+    if len(req.code) > MAX_CODE_CHARS:
+        raise HTTPException(status_code=413, detail="Source code exceeds the maximum allowed length.")
+    if isinstance(req.language, str) and len(req.language) > MAX_LANGUAGE_CHARS:
+        raise HTTPException(status_code=400, detail="Invalid language specification.")
+
+    enforce_ai_rate_limit(uid)
 
     start_time = time.perf_counter()
     outcome_success = False
@@ -842,19 +1010,21 @@ Rules:
 """
         }
         user_content = f"Language: {req.language}\nCode:\n{req.code}"
-        try:
-            response = client.chat.completions.create(
-                model="openai/gpt-oss-20b",
-                messages=[system_message, {"role": "user", "content": user_content}]
-            )
-        except HTTPException:
-            raise
-        except Exception as upstream_err:
-            print("Code Explain Groq Upstream Error:", type(upstream_err).__name__)
-            raise HTTPException(
-                status_code=500,
-                detail="Code explanation service temporarily unavailable."
-            )
+        with _ai_concurrency_slot():
+            try:
+                response = client.chat.completions.create(
+                    model="openai/gpt-oss-20b",
+                    messages=[system_message, {"role": "user", "content": user_content}],
+                    timeout=GROQ_TIMEOUT_SECONDS,
+                )
+            except HTTPException:
+                raise
+            except Exception as upstream_err:
+                print("Code Explain Groq Upstream Error:", type(upstream_err).__name__)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Code explanation service temporarily unavailable."
+                )
 
         choices = getattr(response, "choices", None)
         if not choices or not isinstance(choices, list) or len(choices) == 0:
@@ -953,6 +1123,20 @@ def validate_resume_analysis(data) -> bool:
     return True
 
 
+def _read_bounded_upload(upload_stream, max_bytes: int) -> bytes:
+    """Reads up to max_bytes + 1 from the upload stream cleanly without unbounded buffering."""
+    try:
+        data = upload_stream.read(max_bytes + 1)
+    except TypeError:
+        data = upload_stream.read()
+    if len(data) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail="PDF file exceeds the maximum allowed size.",
+        )
+    return data
+
+
 # ── Resume Review ─────────────────────────────────────────
 @app.post("/api/review-resume")
 def review_resume(id_token: str = Form(""), file: UploadFile = File(...)):
@@ -960,51 +1144,63 @@ def review_resume(id_token: str = Form(""), file: UploadFile = File(...)):
     if not uid:
         raise HTTPException(status_code=401, detail="Authentication token required. Please sign in.")
 
+    enforce_ai_rate_limit(uid)
+
     start_time = time.perf_counter()
     outcome_success = False
     try:
-        pdf_bytes = file.file.read()
-        if not pdf_bytes or len(pdf_bytes.strip()) == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid or unreadable PDF document."
-            )
+        with _ai_concurrency_slot():
+            pdf_bytes = _read_bounded_upload(file.file, MAX_PDF_UPLOAD_BYTES)
+            if not pdf_bytes or len(pdf_bytes.strip()) == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or unreadable PDF document."
+                )
 
-        try:
-            reader = PdfReader(BytesIO(pdf_bytes))
-            if reader.is_encrypted:
+            try:
+                reader = PdfReader(BytesIO(pdf_bytes))
+                if reader.is_encrypted:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Password-protected PDF documents are not supported."
+                    )
+
+                if len(reader.pages) > MAX_PDF_PAGES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="PDF document exceeds the maximum allowed page limit."
+                    )
+
+                resume_text = ""
+                for page in reader.pages:
+                    text = page.extract_text()
+                    if text and text.strip():
+                        resume_text += text + "\n"
+                        if len(resume_text) >= MAX_PDF_TEXT_CHARS:
+                            resume_text = resume_text[:MAX_PDF_TEXT_CHARS] + "\n... [Truncated]"
+                            break
+            except HTTPException:
+                raise
+            except (pypdf_errors.FileNotDecryptedError, pypdf_errors.WrongPasswordError):
                 raise HTTPException(
                     status_code=400,
                     detail="Password-protected PDF documents are not supported."
                 )
+            except (pypdf_errors.PdfReadError, pypdf_errors.ParseError):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or unreadable PDF document."
+                )
 
-            resume_text = ""
-            for page in reader.pages:
-                text = page.extract_text()
-                if text and text.strip():
-                    resume_text += text + "\n"
-        except HTTPException:
-            raise
-        except (pypdf_errors.FileNotDecryptedError, pypdf_errors.WrongPasswordError):
-            raise HTTPException(
-                status_code=400,
-                detail="Password-protected PDF documents are not supported."
-            )
-        except (pypdf_errors.PdfReadError, pypdf_errors.ParseError):
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid or unreadable PDF document."
-            )
+            if not resume_text or not resume_text.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="PDF document contains no readable text. Please upload a text-based PDF."
+                )
 
-        if not resume_text or not resume_text.strip():
-            raise HTTPException(
-                status_code=400,
-                detail="PDF document contains no readable text. Please upload a text-based PDF."
-            )
-
-        system_message = {
-            "role": "system",
-            "content": """You are an expert ATS Resume Reviewer. Return ONLY valid JSON:
+            system_message = {
+                "role": "system",
+                "content": """You are an expert ATS Resume Reviewer. Return ONLY valid JSON:
 {
   "score": 85,
   "strengths": ["..."],
@@ -1012,21 +1208,22 @@ def review_resume(id_token: str = Form(""), file: UploadFile = File(...)):
   "keywords": ["..."]
 }
 Rules: Return ONLY JSON. No markdown. Score 0-100."""
-        }
+            }
 
-        try:
-            response = client.chat.completions.create(
-                model="openai/gpt-oss-20b",
-                messages=[system_message, {"role": "user", "content": resume_text}]
-            )
-        except HTTPException:
-            raise
-        except Exception as upstream_err:
-            print("Resume Review Groq Upstream Error:", type(upstream_err).__name__)
-            raise HTTPException(
-                status_code=500,
-                detail="Resume analysis service temporarily unavailable."
-            )
+            try:
+                response = client.chat.completions.create(
+                    model="openai/gpt-oss-20b",
+                    messages=[system_message, {"role": "user", "content": resume_text}],
+                    timeout=GROQ_TIMEOUT_SECONDS,
+                )
+            except HTTPException:
+                raise
+            except Exception as upstream_err:
+                print("Resume Review Groq Upstream Error:", type(upstream_err).__name__)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Resume analysis service temporarily unavailable."
+                )
 
         choices = getattr(response, "choices", None)
         if not choices or not isinstance(choices, list) or len(choices) == 0:
@@ -1178,6 +1375,17 @@ def repository_copilot(req: RepoRequest):
     if not uid:
         raise HTTPException(status_code=401, detail="Authentication token required. Please sign in.")
 
+    if isinstance(req.repo_url, str) and len(req.repo_url) > MAX_REPO_URL_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid GitHub repository location format. Use https://github.com/owner/repo"
+        )
+    if isinstance(req.goal, str) and len(req.goal) > MAX_GOAL_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail="Analysis goal exceeds the maximum allowed length."
+        )
+
     parsed = parse_github_url(req.repo_url)
     if not parsed:
         raise HTTPException(
@@ -1185,83 +1393,86 @@ def repository_copilot(req: RepoRequest):
             detail="Invalid GitHub repository location format. Use https://github.com/owner/repo"
         )
 
+    enforce_ai_rate_limit(uid)
+
     owner, repo = parsed
 
     start_time = time.perf_counter()
     outcome_success = False
     try:
-        github_token = os.getenv("GITHUB_TOKEN")
-        ctx = fetch_repository_context(owner, repo, goal=req.goal, github_token=github_token)
+        with _ai_concurrency_slot():
+            github_token = os.getenv("GITHUB_TOKEN")
+            ctx = fetch_repository_context(owner, repo, goal=req.goal, github_token=github_token)
 
-        if ctx.upstream_status == 401:
-            raise HTTPException(
-                status_code=502,
-                detail="GitHub service temporarily unavailable. Please try again."
-            )
+            if ctx.upstream_status == 401:
+                raise HTTPException(
+                    status_code=502,
+                    detail="GitHub service temporarily unavailable. Please try again."
+                )
 
-        if ctx.failure_reason == "not_found":
-            raise HTTPException(
-                status_code=404,
-                detail="GitHub repository not found or is private."
-            )
+            if ctx.failure_reason == "not_found":
+                raise HTTPException(
+                    status_code=404,
+                    detail="GitHub repository not found or is private."
+                )
 
-        if ctx.failure_reason == "access_denied":
-            raise HTTPException(
-                status_code=403,
-                detail="GitHub repository access is restricted."
-            )
+            if ctx.failure_reason == "access_denied":
+                raise HTTPException(
+                    status_code=403,
+                    detail="GitHub repository access is restricted."
+                )
 
-        if ctx.failure_reason == "rate_limited":
-            raise HTTPException(
-                status_code=429,
-                detail="GitHub request limit reached. Please try again later."
-            )
+            if ctx.failure_reason == "rate_limited":
+                raise HTTPException(
+                    status_code=429,
+                    detail="GitHub request limit reached. Please try again later."
+                )
 
-        if ctx.failure_reason == "timeout":
-            raise HTTPException(
-                status_code=504,
-                detail="GitHub request timed out. Please try again."
-            )
+            if ctx.failure_reason == "timeout":
+                raise HTTPException(
+                    status_code=504,
+                    detail="GitHub request timed out. Please try again."
+                )
 
-        if ctx.failure_reason in ("network_error", "upstream_error"):
-            raise HTTPException(
-                status_code=502,
-                detail="GitHub service temporarily unavailable. Please try again."
-            )
+            if ctx.failure_reason in ("network_error", "upstream_error"):
+                raise HTTPException(
+                    status_code=502,
+                    detail="GitHub service temporarily unavailable. Please try again."
+                )
 
-        if ctx.failure_reason == "malformed_response":
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to retrieve valid repository information from GitHub."
-            )
+            if ctx.failure_reason == "malformed_response":
+                raise HTTPException(
+                    status_code=502,
+                    detail="Unable to retrieve valid repository information from GitHub."
+                )
 
-        if ctx.error_message and not ctx.is_empty:
-            raise HTTPException(
-                status_code=502,
-                detail="GitHub service temporarily unavailable. Please try again."
-            )
+            if ctx.error_message and not ctx.is_empty:
+                raise HTTPException(
+                    status_code=502,
+                    detail="GitHub service temporarily unavailable. Please try again."
+                )
 
-        if ctx.is_empty:
-            outcome_success = True
-            return {
-                "overview": "The repository is empty or has no commits on its default branch.",
-                "tech_stack": [],
-                "important_files": [],
-                "quick_start": [f"git clone https://github.com/{owner}/{repo}.git"],
-                "developer_insights": {
-                    "architecture": "No codebase structure detected (empty repository).",
-                    "routing": "N/A",
-                    "state_management": "N/A"
-                },
-                "change_plan": {
-                    "files_to_modify": [],
-                    "steps": ["Initialize repository with a README or initial commit."]
+            if ctx.is_empty:
+                outcome_success = True
+                return {
+                    "overview": "The repository is empty or has no commits on its default branch.",
+                    "tech_stack": [],
+                    "important_files": [],
+                    "quick_start": [f"git clone https://github.com/{owner}/{repo}.git"],
+                    "developer_insights": {
+                        "architecture": "No codebase structure detected (empty repository).",
+                        "routing": "N/A",
+                        "state_management": "N/A"
+                    },
+                    "change_plan": {
+                        "files_to_modify": [],
+                        "steps": ["Initialize repository with a README or initial commit."]
+                    }
                 }
-            }
 
-        system_message = {
-            "role": "system",
-            "content": """You are an expert repository analyst. Given repository source code, manifests, file structure, README documentation, and the user's goal, return ONLY a valid JSON object with this exact structure:
+            system_message = {
+                "role": "system",
+                "content": """You are an expert repository analyst. Given repository source code, manifests, file structure, README documentation, and the user's goal, return ONLY a valid JSON object with this exact structure:
 {
   "overview": "A 3-5 sentence summary of the project's purpose and architecture",
   "tech_stack": ["List", "of", "technologies", "used"],
@@ -1294,26 +1505,27 @@ CRITICAL RULES:
    - The "steps" field MUST be an array of separate step strings without numbering prefixes (e.g. do not include "1.", "2.").
    - Each step must contain exactly one actionable step.
 4. FORMAT: Return ONLY the JSON object, no markdown code fences, no commentary."""
-        }
+            }
 
-        repository_context_str = ctx.to_prompt_context()
-        user_content = f"User Goal: {req.goal if req.goal else 'Provide a general architectural overview and map key components.'}\n\n{repository_context_str}"
+            repository_context_str = ctx.to_prompt_context()
+            user_content = f"User Goal: {req.goal if req.goal else 'Provide a general architectural overview and map key components.'}\n\n{repository_context_str}"
 
-        try:
-            response = client.chat.completions.create(
-                model="openai/gpt-oss-20b",
-                messages=[system_message, {"role": "user", "content": user_content}],
-                temperature=0.1,
-                response_format={"type": "json_object"}
-            )
-        except HTTPException:
-            raise
-        except Exception as upstream_err:
-            print("Repository Copilot Groq Upstream Error:", type(upstream_err).__name__)
-            raise HTTPException(
-                status_code=500,
-                detail="Repository analysis service temporarily unavailable."
-            )
+            try:
+                response = client.chat.completions.create(
+                    model="openai/gpt-oss-20b",
+                    messages=[system_message, {"role": "user", "content": user_content}],
+                    temperature=0.1,
+                    response_format={"type": "json_object"},
+                    timeout=GROQ_TIMEOUT_SECONDS,
+                )
+            except HTTPException:
+                raise
+            except Exception as upstream_err:
+                print("Repository Copilot Groq Upstream Error:", type(upstream_err).__name__)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Repository analysis service temporarily unavailable."
+                )
 
         choices = getattr(response, "choices", None)
         if not choices:

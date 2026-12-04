@@ -870,4 +870,19 @@ describe("RepositoryCopilot", () => {
     });
     expect(screen.getByText("Home Destination")).toBeInTheDocument();
   });
+
+  it("displays safe backend goal limit, rate limit, and concurrency messages on 413, 429, and 503", async () => {
+    const user = userEvent.setup();
+    renderAuthenticatedCopilot();
+
+    for (const [status, detail] of [
+      [413, "Analysis goal exceeds the maximum allowed length."],
+      [429, "Rate limit exceeded. Please wait a moment and try again."],
+      [503, "Service is currently busy handling AI requests. Please try again shortly."],
+    ]) {
+      enqueueJsonResponse({ detail }, status);
+      await fillAndSubmitRepo(user, "https://github.com/owner/repo");
+      expect(await screen.findByRole("alert")).toHaveTextContent(`Error: ${detail}`);
+    }
+  });
 });

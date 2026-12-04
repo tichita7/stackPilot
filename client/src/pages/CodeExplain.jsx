@@ -186,15 +186,35 @@ const CodeExplain = () => {
           }
           throw new SafeToolError("Your session has expired or is invalid. Please sign in again.");
         }
-        if (response.status === 503 && errData?.detail === "Authentication verification temporarily unavailable.") {
-          throw new SafeToolError("Authentication verification temporarily unavailable.");
+        if (
+          response.status === 503 &&
+          (errData?.detail === "Authentication verification temporarily unavailable." ||
+            errData?.detail === "Service is currently busy handling AI requests. Please try again shortly.")
+        ) {
+          throw new SafeToolError(errData.detail);
         }
         const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
         if (response.status === 400) {
-          if (detail === "Source code is required.") {
+          if (
+            detail === "Source code is required." ||
+            detail === "Invalid language specification."
+          ) {
             throw new SafeToolError(detail);
           }
           throw new SafeToolError("Source code is required.");
+        }
+        if (
+          response.status === 413 &&
+          (detail === "Source code exceeds the maximum allowed length." ||
+            detail === "Request payload exceeds the maximum allowed size.")
+        ) {
+          throw new SafeToolError(detail);
+        }
+        if (
+          response.status === 429 &&
+          detail === "Rate limit exceeded. Please wait a moment and try again."
+        ) {
+          throw new SafeToolError(detail);
         }
         if (response.status === 502) {
           if (detail === "Unable to generate a valid code explanation. Please try again.") {

@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import os
 import re
+import time
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
@@ -30,9 +31,13 @@ MAX_FETCHED_FILES = 3
 MAX_FILE_CHARS = 3500
 MAX_README_CHARS = 2500
 MAX_FILE_SIZE_BYTES = 50 * 1024  # 50 KB
+MAX_RAW_BASE64_CHARS = 128 * 1024
+MAX_TREE_ENTRIES = 10000
 MAX_TOTAL_CONTEXT_CHARS = 20000
 REQUEST_TIMEOUT_SECONDS = 8
+MAX_GITHUB_TOTAL_DURATION_SECONDS = 20.0
 MAX_TREE_PREVIEW_PATHS = 30
+MAX_REPO_URL_CHARS = 500
 
 
 # ── Exclusion Rules ──────────────────────────────────────────────────────────
@@ -215,7 +220,9 @@ def parse_github_url(url: str) -> Optional[Tuple[str, str]]:
         return None
 
     cleaned_url = url.strip()
-    if not cleaned_url:
+    if not cleaned_url or len(cleaned_url) > MAX_REPO_URL_CHARS:
+        return None
+    if "\\" in cleaned_url or any(ord(c) < 32 for c in cleaned_url):
         return None
 
     try:
@@ -467,6 +474,18 @@ def select_files_from_tree(
     return selected[:max_files]
 
 
+def _decode_bounded_base64(encoded: str, max_chars: int) -> str:
+    """Safely decodes base64 repository file/README content within strict size bounds."""
+    if not isinstance(encoded, str) or not encoded:
+        return ""
+    compact = encoded.strip()
+    if len(compact) > MAX_RAW_BASE64_CHARS:
+        compact = compact[:MAX_RAW_BASE64_CHARS]
+        compact = compact[: len(compact) - (len(compact) % 4)]
+    decoded = base64.b64decode(compact).decode("utf-8", errors="ignore")
+    return sanitize_and_truncate(decoded, max_chars)
+
+
 # ── Safe GitHub API Client & Orchestrator ─────────────────────────────────────
 class GitHubApiClient:
     """
@@ -474,10 +493,15 @@ class GitHubApiClient:
     and graceful error handling across GitHub API calls.
     """
 
-    def __init__(self, github_token: Optional[str] = None):
+    def __init__(
+        self,
+        github_token: Optional[str] = None,
+        total_timeout_seconds: float = MAX_GITHUB_TOTAL_DURATION_SECONDS,
+    ):
         self.github_token = github_token
         self.request_count = 0
         self.last_failure_type: Optional[str] = None
+        self.deadline = time.monotonic() + max(0.1, float(total_timeout_seconds))
 
     def _get_headers(self) -> Dict[str, str]:
         headers = {
@@ -496,9 +520,23 @@ class GitHubApiClient:
             self.last_failure_type = "budget_exhausted"
             return None
 
-        # Verify target URL is strictly on api.github.com
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            self.last_failure_type = "timeout"
+            return None
+
+        # Verify target URL is strictly on https://api.github.com without userinfo/control chars
         try:
+            if not isinstance(url, str) or "\\" in url or any(ord(c) < 32 for c in url):
+                self.last_failure_type = "invalid_url"
+                return None
             parsed = urllib.parse.urlsplit(url)
+            if parsed.username or parsed.password or ("@" in (parsed.netloc or "")):
+                self.last_failure_type = "invalid_url"
+                return None
+            if parsed.port is not None and parsed.port != 443:
+                self.last_failure_type = "invalid_url"
+                return None
             if (parsed.hostname or "").lower() != "api.github.com":
                 self.last_failure_type = "invalid_url"
                 return None
@@ -510,11 +548,12 @@ class GitHubApiClient:
             return None
 
         self.request_count += 1
+        call_timeout = min(REQUEST_TIMEOUT_SECONDS, remaining)
         try:
             response = requests.get(
                 url,
                 headers=self._get_headers(),
-                timeout=REQUEST_TIMEOUT_SECONDS,
+                timeout=call_timeout,
                 allow_redirects=False  # Prevent redirecting away from api.github.com
             )
             return response
@@ -591,7 +630,7 @@ def fetch_repository_context(
         context.error_message = "GitHub repository not found or is private."
         return context
 
-    if repo_res.status_code >= 500:
+    if repo_res.status_code >= 500 or 300 <= repo_res.status_code < 400:
         context.failure_reason = "upstream_error"
         context.error_message = f"GitHub API responded with unexpected status code: {repo_res.status_code}."
         return context
@@ -655,8 +694,7 @@ def fetch_repository_context(
         try:
             readme_data = readme_res.json()
             if isinstance(readme_data, dict) and "content" in readme_data and isinstance(readme_data["content"], str):
-                decoded_readme = base64.b64decode(readme_data["content"]).decode("utf-8", errors="ignore")
-                context.readme_content = sanitize_and_truncate(decoded_readme, MAX_README_CHARS)
+                context.readme_content = _decode_bounded_base64(readme_data["content"], MAX_README_CHARS)
         except Exception:
             context.readme_content = ""
 
@@ -679,6 +717,9 @@ def fetch_repository_context(
                 context.tree_truncated = bool(tree_data.get("truncated", False))
                 raw_tree = tree_data.get("tree", [])
                 if isinstance(raw_tree, list):
+                    if len(raw_tree) > MAX_TREE_ENTRIES:
+                        context.tree_truncated = True
+                        raw_tree = raw_tree[:MAX_TREE_ENTRIES]
                     tree_entries = [e for e in raw_tree if isinstance(e, dict)]
                     blob_paths = [e["path"] for e in tree_entries if e.get("type") == "blob" and isinstance(e.get("path"), str)]
                     context.directory_tree = blob_paths[:MAX_TREE_PREVIEW_PATHS]
@@ -703,12 +744,13 @@ def fetch_repository_context(
         quoted_path = urllib.parse.quote(path)
         content_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{quoted_path}?ref={quoted_branch}"
         file_res = client.safe_get(content_url)
+        if file_res is None and client.last_failure_type == "timeout":
+            break
         if file_res and file_res.status_code == 200:
             try:
                 file_data = file_res.json()
                 if isinstance(file_data, dict) and "content" in file_data and isinstance(file_data["content"], str) and file_data.get("encoding") == "base64":
-                    decoded_file = base64.b64decode(file_data["content"]).decode("utf-8", errors="ignore")
-                    context.selected_files[path] = sanitize_and_truncate(decoded_file, MAX_FILE_CHARS)
+                    context.selected_files[path] = _decode_bounded_base64(file_data["content"], MAX_FILE_CHARS)
             except Exception:
                 continue
 

@@ -710,3 +710,52 @@ class TestGitHubServiceHighRiskFailurePaths:
         assert ctx.failure_reason is None
         assert ctx.selected_files == {}
         assert ctx.total_api_calls == 4
+
+    def test_ssrf_url_controls_and_bounded_client_security(self):
+        from github_service import GitHubApiClient
+
+        client = GitHubApiClient(github_token="ghp_secret_must_never_leak")
+        assert client.safe_get("https://evil.example.com/repos/a/b") is None
+        assert client.last_failure_type == "invalid_url"
+        assert client.safe_get("https://user:pass@api.github.com/repos/a/b") is None
+        assert client.last_failure_type == "invalid_url"
+        assert client.safe_get("https://api.github.com:8443/repos/a/b") is None
+        assert client.last_failure_type == "invalid_url"
+        assert client.safe_get("https://api.github.com/repos/a/b\nX-Inject: 1") is None
+        assert client.last_failure_type == "invalid_url"
+        assert client.safe_get("https://api.github.com\\repos\\a\\b") is None
+        assert client.last_failure_type == "invalid_url"
+
+        # Total duration deadline stops calls immediately when expired
+        expired_client = GitHubApiClient(total_timeout_seconds=0.1)
+        expired_client.deadline = 0.0
+        assert expired_client.safe_get("https://api.github.com/repos/a/b") is None
+        assert expired_client.last_failure_type == "timeout"
+
+    @patch("github_service.requests.get")
+    def test_3xx_redirect_rejected_as_upstream_error(self, mock_get):
+        mock_res = MagicMock(status_code=302, headers={"Location": "https://evil.example"})
+        mock_get.return_value = mock_res
+
+        ctx = fetch_repository_context("owner", "repo")
+        assert ctx.failure_reason == "upstream_error"
+        assert ctx.upstream_status == 302
+        assert mock_get.call_args.kwargs.get("allow_redirects") is False
+
+    @patch("github_service.requests.get")
+    def test_oversized_base64_blob_and_tree_entries_are_bounded(self, mock_get):
+        import github_service
+
+        meta_res = MagicMock(status_code=200, headers={})
+        meta_res.json.return_value = {"name": "repo", "default_branch": "main", "size": 100}
+        langs_res = MagicMock(status_code=200, headers={})
+        langs_res.json.return_value = {"Python": 100}
+        oversized_b64 = base64.b64encode(("Z" * 150000).encode("utf-8")).decode("ascii")
+        readme_res = MagicMock(status_code=200, headers={})
+        readme_res.json.return_value = {"content": oversized_b64}
+        tree_res = MagicMock(status_code=404, headers={})
+        mock_get.side_effect = [meta_res, langs_res, readme_res, tree_res]
+
+        ctx = fetch_repository_context("owner", "repo")
+        assert ctx.failure_reason is None
+        assert len(ctx.readme_content) <= github_service.MAX_README_CHARS + 64

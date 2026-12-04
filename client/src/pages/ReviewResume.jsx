@@ -204,19 +204,37 @@ const ReviewResume = () => {
           }
           throw new SafeToolError("Your session has expired or is invalid. Please sign in again.");
         }
-        if (response.status === 503 && errData?.detail === "Authentication verification temporarily unavailable.") {
-          throw new SafeToolError("Authentication verification temporarily unavailable.");
+        if (
+          response.status === 503 &&
+          (errData?.detail === "Authentication verification temporarily unavailable." ||
+            errData?.detail === "Service is currently busy handling AI requests. Please try again shortly.")
+        ) {
+          throw new SafeToolError(errData.detail);
         }
         if (response.status === 400) {
           const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
           if (
             detail === "Invalid or unreadable PDF document." ||
             detail === "Password-protected PDF documents are not supported." ||
-            detail === "PDF document contains no readable text. Please upload a text-based PDF."
+            detail === "PDF document contains no readable text. Please upload a text-based PDF." ||
+            detail === "PDF document exceeds the maximum allowed page limit."
           ) {
             throw new SafeToolError(detail);
           }
           throw new SafeToolError("Unable to process this PDF. Please upload a valid, readable PDF document.");
+        }
+        if (
+          response.status === 413 &&
+          (errData?.detail === "PDF file exceeds the maximum allowed size." ||
+            errData?.detail === "Request payload exceeds the maximum allowed size.")
+        ) {
+          throw new SafeToolError(errData.detail);
+        }
+        if (
+          response.status === 429 &&
+          errData?.detail === "Rate limit exceeded. Please wait a moment and try again."
+        ) {
+          throw new SafeToolError(errData.detail);
         }
         if (response.status === 502) {
           const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
