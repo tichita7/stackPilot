@@ -79,12 +79,21 @@ const Home = () => {
   const [hoveredTool, setHoveredTool] = useState(null);
   const [typedText, setTypedText] = useState("");
   const [terminalActive, setTerminalActive] = useState(false);
-  const [visibleStats, setVisibleStats] = useState(false);
+  const [visibleStats, setVisibleStats] = useState(
+    () => typeof IntersectionObserver !== "function",
+  );
   const statsRef = useRef(null);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, setUser);
-    return () => unsub();
+    let isActive = true;
+    const unsub = onAuthStateChanged(auth, (u) => {
+      if (!isActive) return;
+      setUser(u);
+    });
+    return () => {
+      isActive = false;
+      unsub();
+    };
   }, []);
 
   const handleGetStarted = () => {
@@ -94,11 +103,11 @@ const Home = () => {
 
   const handleNavClick = (section) => {
     if (section === "tools") {
-      toolsRef.current?.scrollIntoView({ behavior: "smooth" });
+      toolsRef.current?.scrollIntoView?.({ behavior: "smooth" });
     } else if (section === "why") {
-      document.getElementById("why")?.scrollIntoView({ behavior: "smooth" });
+      document.getElementById("why")?.scrollIntoView?.({ behavior: "smooth" });
     } else if (section === "faqs") {
-      document.getElementById("faqs")?.scrollIntoView({ behavior: "smooth" });
+      document.getElementById("faqs")?.scrollIntoView?.({ behavior: "smooth" });
     }
   };
 
@@ -131,14 +140,18 @@ const Home = () => {
 
   // Terminal stagger animation
   useEffect(() => {
-    setTimeout(() => setTerminalActive(true), 400);
+    const timer = setTimeout(() => setTerminalActive(true), 400);
+    return () => clearTimeout(timer);
   }, []);
 
   // Stats counter animation on scroll
   useEffect(() => {
+    if (typeof IntersectionObserver !== "function") {
+      return undefined;
+    }
     const obs = new IntersectionObserver(
       ([e]) => {
-        if (e.isIntersecting) setVisibleStats(true);
+        if (e?.isIntersecting) setVisibleStats(true);
       },
       { threshold: 0.3 },
     );
