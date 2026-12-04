@@ -25,6 +25,7 @@ def run_migration():
 
     print("Connecting to PostgreSQL database...")
     conn = None
+    cur = None
     try:
         conn = psycopg2.connect(database_url)
         cur = conn.cursor()
@@ -46,7 +47,10 @@ def run_migration():
             WHERE table_name = 'sessions' AND column_name IN ('duration_ms', 'success');
         """)
         verified = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
-        cur.close()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
 
         if "duration_ms" in verified and "success" in verified:
             print(f"SUCCESS: Verified columns in sessions table: {verified}")
@@ -57,12 +61,23 @@ def run_migration():
 
     except Exception as e:
         if conn:
-            conn.rollback()
-        print(f"ERROR: Migration failed: {e}", file=sys.stderr)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        print(f"ERROR: Migration failed ({type(e).__name__}).", file=sys.stderr)
         sys.exit(1)
     finally:
+        if cur:
+            try:
+                cur.close()
+            except Exception:
+                pass
         if conn:
-            conn.close()
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

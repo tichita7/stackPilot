@@ -281,3 +281,132 @@ class TestConcurrencyRateLimitPoolAndSecurity:
         assert "\n" not in inserted_args[2]
         assert "\r" not in inserted_args[2]
         mock_release_db.assert_called_once_with(mock_conn)
+
+    def test_streamed_oversized_body_without_content_length_rejected_before_parsing_with_cors(self):
+        async def _send_chunked(path: str, chunks: list[bytes], content_type: str):
+            async def _gen():
+                for chunk in chunks:
+                    yield chunk
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app, raise_app_exceptions=False),
+                base_url="http://testserver",
+            ) as client:
+                return await client.post(
+                    path,
+                    content=_gen(),
+                    headers={
+                        "Content-Type": content_type,
+                        "Origin": "https://stack-pilot-agentic.vercel.app",
+                    },
+                )
+
+        # 1. Chunked JSON request without Content-Length exceeds MAX_JSON_BODY_BYTES before parsing
+        json_chunks = [b'{"id_token":"tok","error":"' + (b"x" * 70000) for _ in range(4)] + [b'"}']
+        with patch("main.verify_firebase_token") as mock_verify:
+            res_json = __import__("asyncio").run(
+                _send_chunked("/api/debug-assistant", json_chunks, "application/json")
+            )
+            mock_verify.assert_not_called()
+        assert res_json.status_code == 413
+        assert res_json.json().get("detail") == "Request payload exceeds the maximum allowed size."
+        assert res_json.headers.get("access-control-allow-origin") == "https://stack-pilot-agentic.vercel.app"
+
+        # 2. Chunked multipart upload without Content-Length stops before PdfReader / multipart completion
+        with patch.object(main, "MAX_PDF_UPLOAD_BYTES", 64), \
+             patch.object(main, "MAX_MULTIPART_OVERHEAD_BYTES", 64), \
+             patch("main.PdfReader") as mock_reader:
+            boundary = "----stackpilotboundary"
+            part_chunks = [
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.pdf\"\r\nContent-Type: application/pdf\r\n\r\n".encode(),
+                b"%PDF-1.4-" + (b"A" * 200),
+                f"\r\n--{boundary}--\r\n".encode(),
+            ]
+            res_pdf = __import__("asyncio").run(
+                _send_chunked(
+                    "/api/review-resume",
+                    part_chunks,
+                    f"multipart/form-data; boundary={boundary}",
+                )
+            )
+            mock_reader.assert_not_called()
+        assert res_pdf.status_code == 413
+        assert res_pdf.json().get("detail") == "PDF file exceeds the maximum allowed size."
+        assert res_pdf.headers.get("access-control-allow-origin") == "https://stack-pilot-agentic.vercel.app"
+
+    def test_misleading_small_content_length_still_enforces_actual_stream_limit(self):
+        async def _send_spoofed_asgi():
+            sent = []
+            chunks = [
+                {"type": "http.request", "body": b'{"id_token":"tok","error":"' + (b"x" * 100), "more_body": True},
+                {"type": "http.request", "body": (b"y" * 200) + b'"}', "more_body": False},
+            ]
+
+            async def receive():
+                return chunks.pop(0) if chunks else {"type": "http.disconnect"}
+
+            async def send(message):
+                sent.append(message)
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/debug-assistant",
+                "raw_path": b"/api/debug-assistant",
+                "query_string": b"",
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", b"16"),
+                    (b"origin", b"https://stack-pilot-agentic.vercel.app"),
+                ],
+                "client": ("127.0.0.1", 12345),
+                "server": ("testserver", 80),
+            }
+            await main.app(scope, receive, send)
+            return sent
+
+        with patch.object(main, "MAX_JSON_BODY_BYTES", 200), \
+             patch("main.verify_firebase_token") as mock_verify:
+            messages = __import__("asyncio").run(_send_spoofed_asgi())
+            mock_verify.assert_not_called()
+
+        start_msg = next(m for m in messages if m["type"] == "http.response.start")
+        body_bytes = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+        headers = {k.lower(): v for k, v in start_msg["headers"]}
+        assert start_msg["status"] == 413
+        assert headers.get(b"access-control-allow-origin") == b"https://stack-pilot-agentic.vercel.app"
+        assert json.loads(body_bytes.decode())["detail"] == "Request payload exceeds the maximum allowed size."
+
+    def test_invalid_content_length_returns_400_with_cors_header(self):
+        res = make_post(
+            "/api/debug-assistant",
+            headers={
+                "Content-Length": "-5",
+                "Origin": "https://stack-pilot-agentic.vercel.app",
+            },
+            json_data={"id_token": "tok", "error": "x"},
+        )
+        assert res.status_code == 400
+        assert res.headers.get("access-control-allow-origin") == "https://stack-pilot-agentic.vercel.app"
+
+    def test_groq_client_explicit_timeout_and_disabled_default_retries(self):
+        assert main.GROQ_TIMEOUT_SECONDS == 30.0
+        assert main.GROQ_MAX_RETRIES == 0
+        assert main.client.timeout == main.GROQ_TIMEOUT_SECONDS
+        assert main.client.max_retries == main.GROQ_MAX_RETRIES
+
+    def test_cors_invalid_explicit_config_fails_closed(self, monkeypatch):
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "*, invalid-origin, ftp://example.com")
+        assert main.get_allowed_cors_origins() == []
+
+    @patch("main.release_db")
+    def test_log_session_handles_pool_exhaustion_without_crashing(self, mock_release_db):
+        exhausted_pool = MagicMock()
+        exhausted_pool.getconn.side_effect = pool.PoolError("connection pool exhausted")
+        with patch.object(main, "connection_pool", exhausted_pool):
+            main.log_session("uid_pool_log", "debug-assistant", "summary")
+        mock_release_db.assert_not_called()

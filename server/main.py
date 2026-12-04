@@ -63,6 +63,7 @@ MAX_REPO_URL_CHARS = _env_int("MAX_REPO_URL_CHARS", 500)
 MAX_LANGUAGE_CHARS = _env_int("MAX_LANGUAGE_CHARS", 64)
 MAX_SYNC_FIELD_CHARS = _env_int("MAX_SYNC_FIELD_CHARS", 255)
 GROQ_TIMEOUT_SECONDS = _env_float("GROQ_TIMEOUT_SECONDS", 30.0)
+GROQ_MAX_RETRIES = _env_int("GROQ_MAX_RETRIES", 0, minimum=0)
 MAX_CONCURRENT_AI_REQUESTS = _env_int("MAX_CONCURRENT_AI_REQUESTS", 8)
 AI_CONCURRENCY_ACQUIRE_TIMEOUT = _env_float("AI_CONCURRENCY_ACQUIRE_TIMEOUT", 0.25)
 AI_RATE_LIMIT_REQUESTS = _env_int("AI_RATE_LIMIT_REQUESTS", 30, minimum=0)
@@ -71,16 +72,22 @@ MAX_RATE_LIMIT_USERS = 10000
 
 
 def get_allowed_cors_origins() -> list[str]:
-    """Determines permitted CORS origins cleanly based on explicit config and environment."""
+    """Determines permitted CORS origins safely; invalid explicit configs fail closed."""
     configured = os.getenv("CORS_ALLOWED_ORIGINS", "")
     if configured.strip():
-        origins = [
-            o.strip().rstrip("/")
-            for o in configured.split(",")
-            if o.strip().startswith(("http://", "https://"))
-        ]
-        if origins:
-            return origins
+        origins = []
+        for raw_origin in configured.split(","):
+            candidate = raw_origin.strip().rstrip("/")
+            if not candidate or "*" in candidate:
+                continue
+            if candidate.startswith(("http://", "https://")) and "://" in candidate:
+                scheme_sep = candidate.find("://")
+                if len(candidate) > scheme_sep + 3:
+                    origins.append(candidate)
+        if not origins:
+            print("CORS configuration notice: CORS_ALLOWED_ORIGINS contained no valid HTTP(S) origins; denying cross-origin access.")
+            return []
+        return origins
     env_mode = (os.getenv("ENVIRONMENT") or os.getenv("ENV") or os.getenv("APP_ENV") or "").strip().lower()
     if env_mode == "production":
         return ["https://stack-pilot-agentic.vercel.app"]
@@ -90,35 +97,95 @@ def get_allowed_cors_origins() -> list[str]:
     ]
 
 
+class PayloadTooLargeError(HTTPException):
+    """Raised during ASGI receive when streamed body exceeds the route limit."""
+
+    def __init__(self, detail: str):
+        super().__init__(status_code=413, detail=detail)
+
+
+class RequestBodyLimitMiddleware:
+    """ASGI middleware enforcing Content-Length and actual streamed body byte limits before parsing."""
+
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    def _limit_for_scope(scope) -> tuple[Optional[int], str]:
+        method = (scope.get("method") or "").upper()
+        path = scope.get("path") or ""
+        if path == "/api/review-resume" and method == "POST":
+            return MAX_PDF_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES, "PDF file exceeds the maximum allowed size."
+        if method == "POST":
+            return MAX_JSON_BODY_BYTES, "Request payload exceeds the maximum allowed size."
+        return None, ""
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit, detail = self._limit_for_scope(scope)
+        if limit is None:
+            await self.app(scope, receive, send)
+            return
+
+        for header_name, header_val in scope.get("headers") or []:
+            if header_name.lower() == b"content-length":
+                try:
+                    content_len = int(header_val.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+                    await resp(scope, receive, send)
+                    return
+                if content_len < 0:
+                    resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+                    await resp(scope, receive, send)
+                    return
+                if content_len > limit:
+                    resp = JSONResponse(status_code=413, content={"detail": detail})
+                    await resp(scope, receive, send)
+                    return
+
+        bytes_received = 0
+        response_started = False
+
+        async def limited_receive():
+            nonlocal bytes_received
+            message = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body") or b""
+                bytes_received += len(body)
+                if bytes_received > limit:
+                    raise PayloadTooLargeError(detail)
+            return message
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except PayloadTooLargeError as exc:
+            if not response_started:
+                resp = JSONResponse(status_code=413, content={"detail": exc.detail})
+                await resp(scope, receive, send)
+            else:
+                raise
+
+
 app = FastAPI(title="StackPilot Enterprise API", version="1.3.0")
 
 
-@app.middleware("http")
-async def enforce_request_body_limit(request: Request, call_next):
-    """Rejects oversized Content-Length requests early before buffering payloads."""
-    raw_len = request.headers.get("content-length")
-    if raw_len is not None:
-        try:
-            content_len = int(raw_len)
-        except ValueError:
-            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
-        if content_len < 0:
-            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
-        if request.url.path == "/api/review-resume":
-            limit = MAX_PDF_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
-            detail = "PDF file exceeds the maximum allowed size."
-        elif request.method == "POST":
-            limit = MAX_JSON_BODY_BYTES
-            detail = "Request payload exceeds the maximum allowed size."
-        else:
-            limit = None
-            detail = ""
-        if limit is not None and content_len > limit:
-            return JSONResponse(status_code=413, content={"detail": detail})
-    return await call_next(request)
+@app.exception_handler(PayloadTooLargeError)
+async def payload_too_large_exception_handler(request: Request, exc: PayloadTooLargeError):
+    return JSONResponse(status_code=413, content={"detail": exc.detail})
 
 
-# Register CORSMiddleware after HTTP body-limit middleware so it wraps outermost responses cleanly
+# Register CORSMiddleware after RequestBodyLimitMiddleware so CORS headers wrap 400/413/5xx responses
+app.add_middleware(RequestBodyLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_allowed_cors_origins(),
@@ -168,7 +235,11 @@ def verify_firebase_token(id_token: str) -> str:
         raise HTTPException(status_code=503, detail="Authentication verification temporarily unavailable.")
 
 
-client = Groq(api_key=os.getenv("GROQ_API_KEY"), timeout=GROQ_TIMEOUT_SECONDS)
+client = Groq(
+    api_key=os.getenv("GROQ_API_KEY"),
+    timeout=GROQ_TIMEOUT_SECONDS,
+    max_retries=GROQ_MAX_RETRIES,
+)
 
 ai_concurrency_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_AI_REQUESTS)
 _rate_limit_lock = threading.Lock()
