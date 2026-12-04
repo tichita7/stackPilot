@@ -5813,3 +5813,160 @@ class TestFix9ATimezoneBoundariesAndUtcDeprecation:
             assert metrics["favorite_assistant"] == "None (0 runs)"
             assert sum(d["total"] for d in data["time_series_7d"]) == 0
 
+
+class TestCoverageGapSecurityAndCleanupPaths:
+    """Targeted tests for uncovered auth guards, DB cleanup, and AI response validation branches."""
+
+    @patch("main.get_db")
+    @patch("main.verify_firebase_token", return_value="")
+    def test_falsy_verified_uid_rejected_before_db_access(self, mock_verify, mock_get_db):
+        """Defensive 401 when verify_firebase_token returns empty UID on sync-user or analytics."""
+        sync_res = make_post_request("/api/sync-user", json_data={"id_token": "tok"})
+        assert sync_res.status_code == 401
+
+        analytics_res = make_request(
+            "/api/dashboard-analytics/user_1",
+            headers={"Authorization": "Bearer tok"},
+        )
+        assert analytics_res.status_code == 401
+        mock_get_db.assert_not_called()
+
+    @patch("main.release_db")
+    @patch("main.get_db")
+    def test_log_session_releases_connection_when_cursor_close_fails(self, mock_get_db, mock_release_db):
+        """Cursor close error in log_session must not leak the pooled DB connection."""
+        from main import log_session
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.close.side_effect = RuntimeError("cursor close error")
+        mock_conn.cursor.return_value = mock_cur
+        mock_get_db.return_value = mock_conn
+
+        log_session("uid_1", "debug-assistant", "summary")
+        mock_release_db.assert_called_once_with(mock_conn)
+
+    @patch("main.release_db")
+    @patch("main.get_db")
+    @patch("main.verify_firebase_token", return_value="uid_close")
+    def test_analytics_returns_data_and_releases_db_when_cursor_close_fails(self, mock_verify, mock_get_db, mock_release_db):
+        """Cursor close failure in analytics finally block must still release pooled connection."""
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchone.return_value = {
+            "recent_sessions": [],
+            "weekly_metrics": [],
+            "favorite_tool": None,
+            "prev_cycle_count": 0,
+            "active_days": [],
+            "performance_metrics": None,
+        }
+        mock_cur.close.side_effect = RuntimeError("cursor close fail")
+        mock_conn.cursor.return_value = mock_cur
+        mock_get_db.return_value = mock_conn
+
+        res = make_request("/api/dashboard-analytics/uid_close", headers={"Authorization": "Bearer tok"})
+        assert res.status_code == 200
+        mock_release_db.assert_called_once_with(mock_conn)
+
+    @patch("main.release_db")
+    @patch("main.get_db")
+    @patch("main.verify_firebase_token", return_value="uid_http_err")
+    def test_sync_user_re_raises_http_exception_cleanly(self, mock_verify, mock_get_db, mock_release_db):
+        """HTTPException raised during sync-user DB block preserves its status without converting to 500."""
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.execute.side_effect = HTTPException(status_code=403, detail="Explicit sync denial")
+        mock_conn.cursor.return_value = mock_cur
+        mock_get_db.return_value = mock_conn
+
+        res = make_post_request("/api/sync-user", json_data={"id_token": "tok"})
+        assert res.status_code == 403
+        assert res.json().get("detail") == "Explicit sync denial"
+        mock_release_db.assert_called_once_with(mock_conn)
+
+    def test_validate_repository_copilot_response_rejects_malformed_nested_types(self):
+        """Validator rejects invalid list/dict container types in repository copilot payload."""
+        base = {
+            "overview": "Valid overview",
+            "tech_stack": ["Python"],
+            "important_files": ["main.py"],
+            "quick_start": ["pytest"],
+            "developer_insights": {"architecture": "Clean"},
+            "change_plan": {"files_to_modify": ["main.py"], "steps": ["Edit"]},
+        }
+        for bad_field, bad_val in [
+            ("tech_stack", "Python"),
+            ("developer_insights", ["not-a-dict"]),
+            ("change_plan", "not-a-dict"),
+        ]:
+            mutated = {**base, bad_field: bad_val}
+            assert validate_repository_copilot_response(mutated) is False
+
+    @pytest.mark.parametrize("malformed_llm_body", [
+        {"overview": "OK", "important_files": "not-a-list"},
+        {"overview": "OK", "quick_start": "not-a-list"},
+        {"overview": "OK", "change_plan": "not-a-dict"},
+        {"overview": "OK", "change_plan": {"files_to_modify": "not-a-list"}},
+    ])
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.fetch_repository_context")
+    @patch("main.verify_firebase_token", return_value="uid_repo_bad")
+    def test_repository_copilot_rejects_malformed_optional_fields_with_502(
+        self, mock_verify, mock_ctx, mock_llm, mock_log, malformed_llm_body
+    ):
+        mock_ctx.return_value = MagicMock(
+            is_empty=False,
+            tree_truncated=False,
+            selected_files={"main.py": "print('hi')"},
+            readme_content="README",
+            directory_tree=["main.py"],
+            all_file_paths={"main.py"},
+            languages={"Python": 100},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200,
+        )
+        mock_llm.return_value = MagicMock(
+            choices=[MagicMock(message=MagicMock(content=json.dumps(malformed_llm_body)))]
+        )
+
+        res = make_post_request(
+            "/api/repository-copilot",
+            json_data={"id_token": "tok", "repo_url": "https://github.com/owner/repo"},
+        )
+        assert res.status_code == 502
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.fetch_repository_context")
+    @patch("main.verify_firebase_token", return_value="uid_meta_only")
+    def test_repository_copilot_defaults_omitted_change_plan_and_adds_metadata_only_disclosure(
+        self, mock_verify, mock_ctx, mock_llm, mock_log
+    ):
+        mock_ctx.return_value = MagicMock(
+            is_empty=False,
+            tree_truncated=False,
+            selected_files={},
+            readme_content="",
+            directory_tree=[],
+            all_file_paths=set(),
+            languages={},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200,
+        )
+        mock_llm.return_value = MagicMock(
+            choices=[MagicMock(message=MagicMock(content=json.dumps({"overview": "Minimal summary."})))]
+        )
+
+        res = make_post_request(
+            "/api/repository-copilot",
+            json_data={"id_token": "tok", "repo_url": "https://github.com/owner/repo"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["change_plan"] == {"files_to_modify": [], "steps": []}
+        assert "directory inventory and source code files were unavailable" in body["overview"]
+

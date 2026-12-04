@@ -30,6 +30,12 @@ build
 .next
 .vercel
 coverage
+coverage/
+client/coverage/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
 package-lock.json
 !/client/package-lock.json
 

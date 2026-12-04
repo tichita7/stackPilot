@@ -623,4 +623,122 @@ describe("Dashboard", () => {
       unmount();
     }
   });
+
+  it("handles HTTP 403, 500, invalid JSON, and network fetch failures with safe error alerts", async () => {
+    const failureCases = [
+      {
+        handler: () =>
+          Promise.resolve(createJsonResponse({ detail: "secret 403" }, { ok: false, status: 403 })),
+        pattern: /access denied/i,
+      },
+      {
+        handler: () =>
+          Promise.resolve(createJsonResponse({ detail: "secret 500" }, { ok: false, status: 500 })),
+        pattern: /unable to load dashboard analytics/i,
+      },
+      {
+        handler: () =>
+          Promise.resolve({
+            ok: true,
+            status: 200,
+            json: vi.fn().mockRejectedValue(new SyntaxError("Unexpected token <")),
+          }),
+        pattern: /invalid server response/i,
+      },
+      {
+        handler: () => Promise.reject(new TypeError("RAW_NETWORK_SOCKET_FAIL")),
+        pattern: /unable to load dashboard analytics/i,
+      },
+    ];
+
+    for (const { handler, pattern } of failureCases) {
+      const user = createSyntheticUser();
+      queuedFetchHandlers.push(
+        () => Promise.resolve(createJsonResponse({ status: "synchronized" })),
+        handler,
+      );
+
+      const { unmount } = renderDashboard({ user });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert")).toBeInTheDocument();
+      });
+      const alertText = screen.getByRole("alert").textContent;
+      expect(alertText).toMatch(pattern);
+      expect(alertText).not.toMatch(/secret|SyntaxError|RAW_NETWORK_SOCKET_FAIL/i);
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+      unmount();
+    }
+  });
+
+  it("tolerates sync-user failure without blocking analytics and degrades invalid timestamps safely", async () => {
+    const user = createSyntheticUser();
+    queuedFetchHandlers.push(
+      () => Promise.reject(new Error("sync network blip")),
+      () =>
+        Promise.resolve(
+          createJsonResponse(
+            createValidAnalytics({
+              telemetry_stream: [
+                {
+                  tool: "code-explain",
+                  input_summary: "Inspect timestamp",
+                  created_at: "not-a-valid-date",
+                },
+              ],
+            }),
+          ),
+        ),
+    );
+
+    renderDashboard({ user });
+
+    await waitFor(() => {
+      expect(screen.getByText("420ms")).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("Inspect timestamp")).toBeInTheDocument();
+    expect(screen.queryByText("Invalid Date")).not.toBeInTheDocument();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it("blocks fetch dispatch if live auth.currentUser drifts during token resolution and clears state on sign-out", async () => {
+    const tokenDeferred = createDeferred();
+    const userA = createSyntheticUser({
+      uid: "uid-drift-a",
+      getIdToken: vi.fn(() => tokenDeferred.promise),
+    });
+
+    renderDashboard({ user: userA });
+
+    // Live user disappears before getIdToken resolves
+    auth.currentUser = null;
+    await act(async () => {
+      tokenDeferred.resolve("stale-token");
+      await Promise.resolve();
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Sign back in cleanly, load analytics, then emit null sign-out
+    const userB = createSyntheticUser({ uid: "uid-clean-b" });
+    queuedFetchHandlers.push(
+      () => Promise.resolve(createJsonResponse({ status: "synchronized" })),
+      () => Promise.resolve(createJsonResponse(createValidAnalytics())),
+    );
+    await act(async () => {
+      emitAuthState(userB);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("420ms")).toBeInTheDocument();
+    });
+
+    await act(async () => {
+      emitAuthState(null);
+    });
+
+    expect(screen.queryByText("420ms")).not.toBeInTheDocument();
+    expect(screen.getByText("No sessions yet. Use a tool to see activity here.")).toBeInTheDocument();
+  });
 });

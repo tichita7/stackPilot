@@ -663,3 +663,50 @@ class TestStructuredFailureClassification:
         res = client.safe_get("https://api.github.com/repos/owner/repo")
         assert res is not None
         assert client.last_failure_type is None
+
+
+class TestGitHubServiceHighRiskFailurePaths:
+    """Targeted regression tests for external failure and rate-limit short-circuit branches."""
+
+    @pytest.mark.parametrize("status_code", [500, 502, 418])
+    @patch("github_service.requests.get")
+    def test_upstream_5xx_or_unexpected_status_mapped_cleanly(self, mock_get, status_code):
+        mock_res = MagicMock(status_code=status_code)
+        mock_res.headers = {}
+        mock_get.return_value = mock_res
+
+        ctx = fetch_repository_context("owner", "repo")
+        assert ctx.failure_reason == "upstream_error"
+        assert ctx.upstream_status == status_code
+        assert str(status_code) in (ctx.error_message or "")
+
+    @patch("github_service.requests.get")
+    def test_malformed_json_metadata_returns_structured_failure(self, mock_get):
+        mock_res = MagicMock(status_code=200)
+        mock_res.json.side_effect = ValueError("Invalid JSON")
+        mock_get.return_value = mock_res
+
+        ctx = fetch_repository_context("owner", "repo")
+        assert ctx.failure_reason == "malformed_response"
+        assert ctx.upstream_status == 200
+        assert "Malformed JSON" in (ctx.error_message or "")
+
+    @patch("github_service.requests.get")
+    def test_low_rate_limit_header_on_tree_halts_file_fetches(self, mock_get):
+        meta_res = MagicMock(status_code=200, headers={"X-RateLimit-Remaining": "10"})
+        meta_res.json.return_value = {"name": "repo", "default_branch": "main", "size": 50}
+        langs_res = MagicMock(status_code=200, headers={})
+        langs_res.json.return_value = {"Python": 100}
+        readme_res = MagicMock(status_code=404, headers={})
+        tree_res = MagicMock(status_code=200, headers={"X-RateLimit-Remaining": "1"})
+        tree_res.json.return_value = {
+            "truncated": False,
+            "tree": [{"type": "blob", "path": "src/app.py"}],
+        }
+
+        mock_get.side_effect = [meta_res, langs_res, readme_res, tree_res]
+
+        ctx = fetch_repository_context("owner", "repo")
+        assert ctx.failure_reason is None
+        assert ctx.selected_files == {}
+        assert ctx.total_api_calls == 4

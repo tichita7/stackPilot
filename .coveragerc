@@ -1,0 +1,9 @@
+[run]
+source = server
+branch = True
+omit =
+    server/tests/*
+    server/venv/*
+
+[report]
+show_missing = True
