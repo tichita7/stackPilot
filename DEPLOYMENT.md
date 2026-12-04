@@ -42,9 +42,14 @@ This runbook documents the verified architecture, runtime configuration, environ
 
 **Optional / Operational Tuning:**
 
-- `GITHUB_TOKEN` — GitHub personal access token for Repository Copilot REST API requests (avoids tight unauthenticated GitHub rate limits).
+- `GITHUB_TOKEN` — Optional GitHub personal access token for Repository Copilot REST API calls. Raises GitHub REST API quota from `60 req/hr` (unauthenticated shared IP) to `5,000 req/hr`. Use a read-only fine-grained token limited to public repository metadata, store only in Render/local `.env` (gitignored), and never commit or expose in client bundles or logs.
+- `PREFER_IPV4` — Default `false` (keep `false` in production). Set `true` only on local development hosts where unreachable IPv6 `AAAA` routes stall TCP connects; binds per-client HTTP/DB connections dynamically via IPv4 while preserving hostname TLS certificate verification.
 - `GROQ_TIMEOUT_SECONDS` — Default `30.0`.
+- `GROQ_CONNECT_TIMEOUT_SECONDS` — Default `5.0`.
 - `GROQ_MAX_RETRIES` — Default `0` (prevents multi-retry latency amplification past gateway timeouts).
+- `FIREBASE_HTTP_TIMEOUT_SECONDS` — Default `10.0`.
+- `DB_CONNECT_TIMEOUT_SECONDS` — Default `5`.
+- `DB_POOL_LIVENESS_ATTEMPTS` — Default `3`.
 - `MAX_PDF_UPLOAD_BYTES` — Default `5242880` (`5 * 1024 * 1024`).
 - `MAX_JSON_BODY_BYTES` — Default `262144` (`256 * 1024`).
 - `MAX_PDF_PAGES` — Default `25`.

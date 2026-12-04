@@ -35,7 +35,9 @@ MAX_RAW_BASE64_CHARS = 128 * 1024
 MAX_TREE_ENTRIES = 10000
 MAX_TOTAL_CONTEXT_CHARS = 20000
 REQUEST_TIMEOUT_SECONDS = 8
+GITHUB_CONNECT_TIMEOUT_SECONDS = 5
 MAX_GITHUB_TOTAL_DURATION_SECONDS = 20.0
+MAX_GITHUB_REDIRECT_HOPS = 2
 MAX_TREE_PREVIEW_PATHS = 30
 MAX_REPO_URL_CHARS = 500
 
@@ -512,60 +514,96 @@ class GitHubApiClient:
             headers["Authorization"] = f"token {self.github_token}"
         return headers
 
-    def safe_get(self, url: str) -> Optional[requests.Response]:
-        """Executes a bounded GET request respecting the request budget and security boundaries."""
-        self.last_failure_type = None
-
-        if self.request_count >= MAX_GITHUB_REQUESTS:
-            self.last_failure_type = "budget_exhausted"
-            return None
-
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            self.last_failure_type = "timeout"
-            return None
-
-        # Verify target URL is strictly on https://api.github.com without userinfo/control chars
+    @staticmethod
+    def _is_valid_api_url(url: str) -> bool:
+        """Validates that a URL strictly targets https://api.github.com (port 443, no userinfo/control chars)."""
         try:
             if not isinstance(url, str) or "\\" in url or any(ord(c) < 32 for c in url):
-                self.last_failure_type = "invalid_url"
-                return None
+                return False
             parsed = urllib.parse.urlsplit(url)
             if parsed.username or parsed.password or ("@" in (parsed.netloc or "")):
-                self.last_failure_type = "invalid_url"
-                return None
+                return False
             if parsed.port is not None and parsed.port != 443:
-                self.last_failure_type = "invalid_url"
-                return None
+                return False
             if (parsed.hostname or "").lower() != "api.github.com":
-                self.last_failure_type = "invalid_url"
-                return None
+                return False
             if parsed.scheme.lower() != "https":
-                self.last_failure_type = "invalid_url"
-                return None
+                return False
+            return True
         except Exception:
+            return False
+
+    def safe_get(self, url: str) -> Optional[requests.Response]:
+        """Executes a bounded GET request, following up to 2 validated same-host api.github.com redirects."""
+        self.last_failure_type = None
+
+        if not self._is_valid_api_url(url):
             self.last_failure_type = "invalid_url"
             return None
 
-        self.request_count += 1
-        call_timeout = min(REQUEST_TIMEOUT_SECONDS, remaining)
-        try:
-            response = requests.get(
-                url,
-                headers=self._get_headers(),
-                timeout=call_timeout,
-                allow_redirects=False  # Prevent redirecting away from api.github.com
-            )
+        current_url = url
+        hops = 0
+        seen_urls = {current_url}
+
+        while True:
+            if self.request_count >= MAX_GITHUB_REQUESTS:
+                self.last_failure_type = "budget_exhausted"
+                return None
+
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                self.last_failure_type = "timeout"
+                return None
+
+            self.request_count += 1
+            call_timeout = min(REQUEST_TIMEOUT_SECONDS, remaining)
+            connect_timeout = min(GITHUB_CONNECT_TIMEOUT_SECONDS, call_timeout)
+            try:
+                response = requests.get(
+                    current_url,
+                    headers=self._get_headers(),
+                    timeout=(connect_timeout, call_timeout),
+                    allow_redirects=False  # Never auto-follow redirects; validate each hop explicitly
+                )
+            except requests.Timeout:
+                self.last_failure_type = "timeout"
+                return None
+            except requests.RequestException:
+                self.last_failure_type = "network_error"
+                return None
+            except Exception:
+                self.last_failure_type = "network_error"
+                return None
+
+            if response.status_code in (301, 302, 303, 307, 308):
+                raw_location = (
+                    response.headers.get("Location")
+                    if hasattr(response, "headers") and response.headers
+                    else None
+                )
+                if not isinstance(raw_location, str) or not raw_location.strip():
+                    self.last_failure_type = "invalid_url"
+                    return response
+
+                candidate_url = urllib.parse.urljoin(current_url, raw_location.strip())
+                if not self._is_valid_api_url(candidate_url):
+                    self.last_failure_type = "invalid_url"
+                    return response
+
+                if candidate_url in seen_urls:
+                    self.last_failure_type = "redirect_loop"
+                    return response
+
+                if hops >= MAX_GITHUB_REDIRECT_HOPS:
+                    self.last_failure_type = "redirect_limit"
+                    return response
+
+                seen_urls.add(candidate_url)
+                current_url = candidate_url
+                hops += 1
+                continue
+
             return response
-        except requests.Timeout:
-            self.last_failure_type = "timeout"
-            return None
-        except requests.RequestException:
-            self.last_failure_type = "network_error"
-            return None
-        except Exception:
-            self.last_failure_type = "network_error"
-            return None
 
 
 def fetch_repository_context(
@@ -676,8 +714,22 @@ def fetch_repository_context(
         context.is_empty = True
         return context
 
+    target_owner, target_repo = owner, repo
+    canonical_full_name = repo_data.get("full_name")
+    if isinstance(canonical_full_name, str) and canonical_full_name.count("/") == 1:
+        c_owner, c_repo = canonical_full_name.split("/", 1)
+        if (
+            c_owner
+            and c_repo
+            and re.fullmatch(r"[A-Za-z0-9._-]+", c_owner)
+            and re.fullmatch(r"[A-Za-z0-9._-]+", c_repo)
+            and c_owner not in (".", "..")
+            and c_repo not in (".", "..")
+        ):
+            target_owner, target_repo = c_owner, c_repo
+
     # 2. Fetch Languages (Call 2)
-    langs_url = f"https://api.github.com/repos/{owner}/{repo}/languages"
+    langs_url = f"https://api.github.com/repos/{target_owner}/{target_repo}/languages"
     langs_res = client.safe_get(langs_url)
     if langs_res and langs_res.status_code == 200:
         try:
@@ -688,7 +740,7 @@ def fetch_repository_context(
             context.languages = {}
 
     # 3. Fetch README (Call 3)
-    readme_url = f"https://api.github.com/repos/{owner}/{repo}/readme"
+    readme_url = f"https://api.github.com/repos/{target_owner}/{target_repo}/readme"
     readme_res = client.safe_get(readme_url)
     if readme_res and readme_res.status_code == 200:
         try:
@@ -700,7 +752,7 @@ def fetch_repository_context(
 
     # 4. Fetch Git Tree (Call 4)
     quoted_branch = urllib.parse.quote(default_branch, safe="")
-    tree_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{quoted_branch}?recursive=1"
+    tree_url = f"https://api.github.com/repos/{target_owner}/{target_repo}/git/trees/{quoted_branch}?recursive=1"
     tree_res = client.safe_get(tree_url)
 
     if tree_res and tree_res.status_code == 409:
@@ -742,7 +794,7 @@ def fetch_repository_context(
             break
         # Safe URL construction from validated components
         quoted_path = urllib.parse.quote(path)
-        content_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{quoted_path}?ref={quoted_branch}"
+        content_url = f"https://api.github.com/repos/{target_owner}/{target_repo}/contents/{quoted_path}?ref={quoted_branch}"
         file_res = client.safe_get(content_url)
         if file_res is None and client.last_failure_type == "timeout":
             break

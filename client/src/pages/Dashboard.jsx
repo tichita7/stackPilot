@@ -6,6 +6,29 @@ import NavLogo from "../components/NavLogo";
 import CustomUserMenu from "../components/CustomUserMenu";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oom6.onrender.com";
+const ANALYTICS_REFRESH_INTERVAL_MS = 60_000;
+const TRANSIENT_RETRY_DELAY_MS = 250;
+
+const isTransientHttpStatus = (status) =>
+  status === 500 || status === 502 || status === 503 || status === 504;
+
+const waitWithAbort = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 
 class SafeToolError extends Error {}
 
@@ -134,29 +157,44 @@ const Dashboard = () => {
 
   const userUid = getAuthUid(user);
 
-  // Effect 2: sync + fetch analytics
+  // Effect 2: sync + fetch analytics (with 1 bounded transient retry and 60s auto-refresh)
   useEffect(() => {
     if (!userUid) return undefined;
 
     const activeUser = userRef.current;
     const sessionId = authSessionRef.current;
-    const controller = new AbortController();
-    if (activeControllerRef.current) {
-      activeControllerRef.current.abort();
-    }
-    activeControllerRef.current = controller;
+    let fetchInProgress = false;
+    let syncedThisSession = false;
 
-    const isCurrent = () =>
-      !controller.signal.aborted &&
-      isMountedRef.current &&
-      authSessionRef.current === sessionId &&
-      getAuthUid(auth.currentUser) === userUid;
+    const runAnalyticsFetch = async ({ isBackgroundRefresh = false } = {}) => {
+      if (
+        fetchInProgress ||
+        !isMountedRef.current ||
+        authSessionRef.current !== sessionId ||
+        getAuthUid(auth.currentUser) !== userUid
+      ) {
+        return;
+      }
 
-    const slowTimer = setTimeout(() => {
-      if (isCurrent()) setSlowLoad(true);
-    }, 8000);
+      fetchInProgress = true;
+      const controller = new AbortController();
+      if (activeControllerRef.current) {
+        activeControllerRef.current.abort();
+      }
+      activeControllerRef.current = controller;
 
-    const fetchData = async () => {
+      const isCurrent = () =>
+        !controller.signal.aborted &&
+        isMountedRef.current &&
+        authSessionRef.current === sessionId &&
+        getAuthUid(auth.currentUser) === userUid;
+
+      const slowTimer = !isBackgroundRefresh
+        ? setTimeout(() => {
+            if (isCurrent()) setSlowLoad(true);
+          }, 8000)
+        : null;
+
       try {
         if (!isCurrent()) return;
         const currentUser = auth.currentUser;
@@ -175,29 +213,55 @@ const Dashboard = () => {
           );
         }
 
-        // Fire sync in background — don't await it, don't let it block
-        fetch(`${API_BASE_URL}/api/sync-user`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            id_token: idToken,
-            email: activeUser?.email || "",
-            name: activeUser?.displayName || "",
-          }),
-          signal: controller.signal,
-        }).catch(() => {}); // intentionally silent
-
-        // Fetch analytics immediately, parallel to sync
-        const res = await fetch(
-          `${API_BASE_URL}/api/dashboard-analytics/${encodeURIComponent(userUid)}`,
-          {
-            headers: {
-              Authorization: `Bearer ${idToken}`,
-            },
+        // Fire sync in background once per session mount — don't block analytics
+        if (!isBackgroundRefresh && !syncedThisSession) {
+          syncedThisSession = true;
+          fetch(`${API_BASE_URL}/api/sync-user`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              id_token: idToken,
+              email: activeUser?.email || "",
+              name: activeUser?.displayName || "",
+            }),
             signal: controller.signal,
-          },
-        );
-        if (!isCurrent()) return;
+          }).catch(() => {}); // intentionally silent
+        }
+
+        // Fetch analytics with at most 1 bounded retry on transient network/5xx errors
+        let res = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            res = await fetch(
+              `${API_BASE_URL}/api/dashboard-analytics/${encodeURIComponent(userUid)}`,
+              {
+                headers: {
+                  Authorization: `Bearer ${idToken}`,
+                },
+                signal: controller.signal,
+              },
+            );
+          } catch (fetchErr) {
+            if (fetchErr?.name === "AbortError" || !isCurrent()) return;
+            if (attempt === 0) {
+              await waitWithAbort(TRANSIENT_RETRY_DELAY_MS, controller.signal);
+              if (!isCurrent()) return;
+              continue;
+            }
+            throw fetchErr;
+          }
+
+          if (!isCurrent()) return;
+
+          if (!res.ok && isTransientHttpStatus(res.status) && attempt === 0) {
+            await waitWithAbort(TRANSIENT_RETRY_DELAY_MS, controller.signal);
+            if (!isCurrent()) return;
+            continue;
+          }
+          break;
+        }
+
+        if (!res || !isCurrent()) return;
 
         if (!res.ok) {
           if (res.status === 401) {
@@ -233,25 +297,40 @@ const Dashboard = () => {
         clearTimeout(slowTimer);
         setAnalytics(payload);
         setError(null);
+        setSlowLoad(false);
         setLoading(false);
       } catch (err) {
         clearTimeout(slowTimer);
         if (err?.name === "AbortError" || !isCurrent()) return;
-        setAnalytics(null);
-        setError(
+        const message =
           err instanceof SafeToolError
             ? err.message
-            : "Unable to load dashboard analytics right now.",
-        );
-        setLoading(false);
+            : "Unable to load dashboard analytics right now.";
+        if (!isBackgroundRefresh) {
+          setAnalytics(null);
+          setError(message);
+          setLoading(false);
+        } else if (err instanceof SafeToolError) {
+          setError(message);
+        }
+      } finally {
+        clearTimeout(slowTimer);
+        fetchInProgress = false;
+        if (activeControllerRef.current === controller) {
+          activeControllerRef.current = null;
+        }
       }
     };
 
-    fetchData();
+    runAnalyticsFetch({ isBackgroundRefresh: false });
+    const refreshInterval = setInterval(() => {
+      runAnalyticsFetch({ isBackgroundRefresh: true });
+    }, ANALYTICS_REFRESH_INTERVAL_MS);
+
     return () => {
-      clearTimeout(slowTimer);
-      controller.abort();
-      if (activeControllerRef.current === controller) {
+      clearInterval(refreshInterval);
+      if (activeControllerRef.current) {
+        activeControllerRef.current.abort();
         activeControllerRef.current = null;
       }
     };

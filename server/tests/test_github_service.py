@@ -759,3 +759,106 @@ class TestGitHubServiceHighRiskFailurePaths:
         ctx = fetch_repository_context("owner", "repo")
         assert ctx.failure_reason is None
         assert len(ctx.readme_content) <= github_service.MAX_README_CHARS + 64
+
+    @patch("github_service.requests.get")
+    def test_safe_same_host_redirect_followed_for_moved_repo_using_canonical_name(self, mock_get):
+        from github_service import fetch_repository_context
+
+        redirect_res = MagicMock(
+            status_code=301,
+            headers={"Location": "https://api.github.com/repositories/10270250"},
+        )
+        meta_res = MagicMock(status_code=200, headers={"X-RateLimit-Remaining": "50"})
+        meta_res.json.return_value = {
+            "name": "react",
+            "full_name": "react/react",
+            "default_branch": "main",
+            "size": 1000,
+        }
+        langs_res = MagicMock(status_code=200, headers={})
+        langs_res.json.return_value = {"JavaScript": 100}
+        readme_res = MagicMock(status_code=200, headers={})
+        readme_res.json.return_value = {
+            "content": base64.b64encode(b"# React").decode("ascii"),
+        }
+        tree_res = MagicMock(status_code=200, headers={"X-RateLimit-Remaining": "47"})
+        tree_res.json.return_value = {
+            "truncated": False,
+            "tree": [
+                {"path": "package.json", "type": "blob", "size": 250},
+                {"path": "src/index.js", "type": "blob", "size": 120},
+            ],
+        }
+        pkg_res = MagicMock(status_code=200, headers={})
+        pkg_res.json.return_value = {
+            "encoding": "base64",
+            "content": base64.b64encode(b'{"name":"react"}').decode("ascii"),
+        }
+        idx_res = MagicMock(status_code=200, headers={})
+        idx_res.json.return_value = {
+            "encoding": "base64",
+            "content": base64.b64encode(b"export default {};").decode("ascii"),
+        }
+        mock_get.side_effect = [
+            redirect_res,
+            meta_res,
+            langs_res,
+            readme_res,
+            tree_res,
+            pkg_res,
+            idx_res,
+        ]
+
+        ctx = fetch_repository_context("facebook", "react", goal="Architecture")
+
+        assert ctx.failure_reason is None
+        assert ctx.upstream_status == 200
+        assert ctx.total_api_calls == 7
+        assert set(ctx.selected_files.keys()) == {"package.json", "src/index.js"}
+        called_urls = [call.args[0] for call in mock_get.call_args_list]
+        assert called_urls[0] == "https://api.github.com/repos/facebook/react"
+        assert called_urls[1] == "https://api.github.com/repositories/10270250"
+        assert called_urls[2] == "https://api.github.com/repos/react/react/languages"
+        assert called_urls[4] == "https://api.github.com/repos/react/react/git/trees/main?recursive=1"
+        assert all(call.kwargs.get("allow_redirects") is False for call in mock_get.call_args_list)
+
+    @patch("github_service.requests.get")
+    def test_redirect_security_rejects_loops_excess_hops_and_unsafe_targets(self, mock_get):
+        from github_service import GitHubApiClient
+
+        # 1. Redirect loop detected cleanly (A -> B -> A)
+        client_loop = GitHubApiClient()
+        hop_a = MagicMock(status_code=301, headers={"Location": "https://api.github.com/repositories/2"})
+        hop_b = MagicMock(status_code=301, headers={"Location": "https://api.github.com/repos/a/b"})
+        mock_get.side_effect = [hop_a, hop_b]
+        res_loop = client_loop.safe_get("https://api.github.com/repos/a/b")
+        assert res_loop.status_code == 301
+        assert client_loop.last_failure_type == "redirect_loop"
+        assert client_loop.request_count == 2
+
+        # 2. Maximum 2 redirect hops enforced cleanly
+        mock_get.reset_mock()
+        client_hops = GitHubApiClient()
+        h1 = MagicMock(status_code=302, headers={"Location": "https://api.github.com/r/1"})
+        h2 = MagicMock(status_code=302, headers={"Location": "https://api.github.com/r/2"})
+        h3 = MagicMock(status_code=302, headers={"Location": "https://api.github.com/r/3"})
+        mock_get.side_effect = [h1, h2, h3]
+        res_hops = client_hops.safe_get("https://api.github.com/r/0")
+        assert res_hops.status_code == 302
+        assert client_hops.last_failure_type == "redirect_limit"
+        assert client_hops.request_count == 3
+
+        # 3. Non-HTTPS, non-443, and userinfo redirect targets are never requested
+        for unsafe_loc in (
+            "http://api.github.com/repositories/1",
+            "https://api.github.com:8443/repositories/1",
+            "https://user@api.github.com/repositories/1",
+        ):
+            mock_get.reset_mock()
+            mock_get.side_effect = None
+            client_unsafe = GitHubApiClient()
+            mock_get.return_value = MagicMock(status_code=301, headers={"Location": unsafe_loc})
+            res_unsafe = client_unsafe.safe_get("https://api.github.com/repos/a/b")
+            assert res_unsafe.status_code == 301
+            assert client_unsafe.last_failure_type == "invalid_url"
+            mock_get.assert_called_once()

@@ -16,7 +16,11 @@ import firebase_admin
 from firebase_admin import credentials, auth as firebase_auth
 import os
 import json
+import socket
+import urllib.parse
+import httpx
 import requests
+from requests.adapters import HTTPAdapter
 import base64
 import re
 import threading
@@ -50,6 +54,21 @@ def _env_float(name: str, default: float, minimum: float = 0.1) -> float:
         return default
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+PREFER_IPV4 = _env_bool("PREFER_IPV4", False)
+
+
 # ── Production Resource Limits ───────────────────────────
 MAX_PDF_UPLOAD_BYTES = _env_int("MAX_PDF_UPLOAD_BYTES", 5 * 1024 * 1024)
 MAX_MULTIPART_OVERHEAD_BYTES = 128 * 1024
@@ -63,7 +82,11 @@ MAX_REPO_URL_CHARS = _env_int("MAX_REPO_URL_CHARS", 500)
 MAX_LANGUAGE_CHARS = _env_int("MAX_LANGUAGE_CHARS", 64)
 MAX_SYNC_FIELD_CHARS = _env_int("MAX_SYNC_FIELD_CHARS", 255)
 GROQ_TIMEOUT_SECONDS = _env_float("GROQ_TIMEOUT_SECONDS", 30.0)
+GROQ_CONNECT_TIMEOUT_SECONDS = _env_float("GROQ_CONNECT_TIMEOUT_SECONDS", 5.0)
 GROQ_MAX_RETRIES = _env_int("GROQ_MAX_RETRIES", 0, minimum=0)
+FIREBASE_HTTP_TIMEOUT_SECONDS = _env_float("FIREBASE_HTTP_TIMEOUT_SECONDS", 10.0)
+DB_CONNECT_TIMEOUT_SECONDS = _env_int("DB_CONNECT_TIMEOUT_SECONDS", 5)
+DB_POOL_LIVENESS_ATTEMPTS = _env_int("DB_POOL_LIVENESS_ATTEMPTS", 3)
 MAX_CONCURRENT_AI_REQUESTS = _env_int("MAX_CONCURRENT_AI_REQUESTS", 8)
 AI_CONCURRENCY_ACQUIRE_TIMEOUT = _env_float("AI_CONCURRENCY_ACQUIRE_TIMEOUT", 0.25)
 AI_RATE_LIMIT_REQUESTS = _env_int("AI_RATE_LIMIT_REQUESTS", 30, minimum=0)
@@ -195,13 +218,47 @@ app.add_middleware(
 )
 
 
+class _IPv4SourceAddressAdapter(HTTPAdapter):
+    """Instance-scoped HTTPAdapter binding outbound sockets to IPv4 without global socket patching."""
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs["source_address"] = ("0.0.0.0", 0)
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+
+def _build_groq_client() -> Groq:
+    """Constructs the Groq SDK client with bounded connect timeout and optional opt-in IPv4 binding."""
+    timeout_cfg = httpx.Timeout(GROQ_TIMEOUT_SECONDS, connect=GROQ_CONNECT_TIMEOUT_SECONDS)
+    http_client_kwargs: dict = {"timeout": timeout_cfg}
+    if PREFER_IPV4:
+        http_client_kwargs["transport"] = httpx.HTTPTransport(local_address="0.0.0.0")
+    return Groq(
+        api_key=os.getenv("GROQ_API_KEY"),
+        timeout=GROQ_TIMEOUT_SECONDS,
+        max_retries=GROQ_MAX_RETRIES,
+        http_client=httpx.Client(**http_client_kwargs),
+    )
+
+
 # ── Firebase Admin Init ──────────────────────────────────
 # Reads the full service account JSON from environment variable
 _raw_key = os.getenv("FIREBASE_SERVICE_ACCOUNT_KEY")
 if _raw_key:
     _cred_dict = json.loads(_raw_key)
     _cred = credentials.Certificate(_cred_dict)
-    firebase_admin.initialize_app(_cred)
+    _firebase_app = firebase_admin.initialize_app(
+        _cred,
+        options={"httpTimeout": FIREBASE_HTTP_TIMEOUT_SECONDS},
+    )
+    if PREFER_IPV4:
+        try:
+            _auth_client = firebase_auth._get_client(_firebase_app)
+            _auth_client._token_verifier.request.session.mount(
+                "https://",
+                _IPv4SourceAddressAdapter(),
+            )
+        except Exception as fb_net_err:
+            print("Firebase IPv4 transport notice:", type(fb_net_err).__name__)
     print("Firebase Admin SDK Initialized Successfully.")
 else:
     print("WARNING: FIREBASE_SERVICE_ACCOUNT_KEY not set. Token verification disabled.")
@@ -235,11 +292,7 @@ def verify_firebase_token(id_token: str) -> str:
         raise HTTPException(status_code=503, detail="Authentication verification temporarily unavailable.")
 
 
-client = Groq(
-    api_key=os.getenv("GROQ_API_KEY"),
-    timeout=GROQ_TIMEOUT_SECONDS,
-    max_retries=GROQ_MAX_RETRIES,
-)
+client = _build_groq_client()
 
 ai_concurrency_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_AI_REQUESTS)
 _rate_limit_lock = threading.Lock()
@@ -296,14 +349,64 @@ connection_pool = None
 HAS_METRICS_COLUMNS = False
 
 
+def _resolve_db_pool_kwargs(dsn: Optional[str]) -> dict:
+    pool_kwargs = {
+        "minconn": 2,
+        "maxconn": 10,
+        "dsn": dsn,
+        "cursor_factory": RealDictCursor,
+        "connect_timeout": DB_CONNECT_TIMEOUT_SECONDS,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+    }
+    if PREFER_IPV4 and isinstance(dsn, str) and dsn.strip():
+        try:
+            parsed = urllib.parse.urlsplit(dsn.strip())
+            if parsed.hostname:
+                addr_info = socket.getaddrinfo(
+                    parsed.hostname,
+                    parsed.port or 5432,
+                    socket.AF_INET,
+                    socket.SOCK_STREAM,
+                )
+                if addr_info:
+                    pool_kwargs["host"] = parsed.hostname
+                    pool_kwargs["hostaddr"] = addr_info[0][4][0]
+        except Exception as dns_err:
+            print("Database IPv4 resolution notice:", type(dns_err).__name__)
+    return pool_kwargs
+
+
 def init_pool():
     global connection_pool
-    connection_pool = pool.ThreadedConnectionPool(
-        minconn=2,
-        maxconn=10,
-        dsn=os.getenv("DATABASE_URL"),
-        cursor_factory=RealDictCursor
-    )
+    pool_kwargs = _resolve_db_pool_kwargs(os.getenv("DATABASE_URL"))
+    connection_pool = pool.ThreadedConnectionPool(**pool_kwargs)
+
+
+def _is_connection_alive(conn) -> bool:
+    """Probes a pooled PostgreSQL connection and cleans up its read-only check transaction."""
+    if not conn:
+        return False
+    closed_flag = getattr(conn, "closed", 0)
+    if isinstance(closed_flag, int) and closed_flag != 0:
+        return False
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT 1;")
+        cur.fetchone()
+        conn.rollback()
+        return True
+    except Exception:
+        return False
+    finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
 
 
 def get_db():
@@ -312,13 +415,21 @@ def get_db():
             status_code=503,
             detail="Database temporarily busy. Please try again shortly.",
         )
-    try:
-        return connection_pool.getconn()
-    except pool.PoolError:
-        raise HTTPException(
-            status_code=503,
-            detail="Database temporarily busy. Please try again shortly.",
-        )
+    for _ in range(DB_POOL_LIVENESS_ATTEMPTS):
+        try:
+            conn = connection_pool.getconn()
+        except pool.PoolError:
+            raise HTTPException(
+                status_code=503,
+                detail="Database temporarily busy. Please try again shortly.",
+            )
+        if _is_connection_alive(conn):
+            return conn
+        release_db(conn, close=True)
+    raise HTTPException(
+        status_code=503,
+        detail="Database temporarily busy. Please try again shortly.",
+    )
 
 
 def release_db(conn, close: bool = False):

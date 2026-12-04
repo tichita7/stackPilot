@@ -741,4 +741,112 @@ describe("Dashboard", () => {
     expect(screen.queryByText("420ms")).not.toBeInTheDocument();
     expect(screen.getByText("No sessions yet. Use a tool to see activity here.")).toBeInTheDocument();
   });
+
+  it("retries once on transient analytics 500 failure and recovers without error banner", async () => {
+    const user = createSyntheticUser({ uid: "uid-retry-ok" });
+    queuedFetchHandlers.push(
+      () => Promise.resolve(createJsonResponse({ status: "synchronized" })),
+      () => Promise.resolve(createJsonResponse({ detail: "transient" }, { ok: false, status: 500 })),
+      () => Promise.resolve(createJsonResponse(createValidAnalytics())),
+    );
+
+    renderDashboard({ user });
+
+    await waitFor(() => {
+      expect(screen.getByText("420ms")).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    const analyticsCalls = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes("/api/dashboard-analytics/"),
+    );
+    expect(analyticsCalls).toHaveLength(2);
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not retry non-transient 403 errors and caps transient retries at one attempt", async () => {
+    const user = createSyntheticUser({ uid: "uid-retry-cap" });
+    queuedFetchHandlers.push(
+      () => Promise.resolve(createJsonResponse({ status: "synchronized" })),
+      () => Promise.resolve(createJsonResponse({ detail: "err1" }, { ok: false, status: 503 })),
+      () => Promise.resolve(createJsonResponse({ detail: "err2" }, { ok: false, status: 503 })),
+    );
+
+    const { unmount } = renderDashboard({ user });
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+    });
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/dashboard-analytics/")),
+    ).toHaveLength(2);
+    unmount();
+
+    fetchMock.mockClear();
+    const user403 = createSyntheticUser({ uid: "uid-403-no-retry" });
+    queuedFetchHandlers.push(
+      () => Promise.resolve(createJsonResponse({ status: "synchronized" })),
+      () => Promise.resolve(createJsonResponse({ detail: "forbidden" }, { ok: false, status: 403 })),
+    );
+    renderDashboard({ user: user403 });
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/access denied/i);
+    });
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/dashboard-analytics/")),
+    ).toHaveLength(1);
+  });
+
+  it("refreshes analytics every 60s matching AUTO-REFRESH badge and cleans up timer on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      const user = createSyntheticUser({ uid: "uid-auto-refresh" });
+      queuedFetchHandlers.push(
+        () => Promise.resolve(createJsonResponse({ status: "synchronized" })),
+        () => Promise.resolve(createJsonResponse(createValidAnalytics())),
+        () =>
+          Promise.resolve(
+            createJsonResponse(
+              createValidAnalytics({
+                metrics: {
+                  ...createValidAnalytics().metrics,
+                  avg_latency: "315ms",
+                },
+              }),
+            ),
+          ),
+      );
+
+      const { unmount } = renderDashboard({ user });
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText("420ms")).toBeInTheDocument();
+      expect(screen.getByText("AUTO-REFRESH: 60S")).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText("315ms")).toBeInTheDocument();
+      expect(
+        fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/sync-user")),
+      ).toHaveLength(1);
+      expect(
+        fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/dashboard-analytics/")),
+      ).toHaveLength(2);
+
+      unmount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+      });
+      expect(
+        fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/dashboard-analytics/")),
+      ).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

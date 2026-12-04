@@ -410,3 +410,76 @@ class TestConcurrencyRateLimitPoolAndSecurity:
         with patch.object(main, "connection_pool", exhausted_pool):
             main.log_session("uid_pool_log", "debug-assistant", "summary")
         mock_release_db.assert_not_called()
+
+    def test_get_db_discards_stale_connections_and_cleans_up_liveness_probe(self):
+        stale_closed = MagicMock(closed=1)
+        stale_dead_query = MagicMock(closed=0)
+        stale_dead_cur = MagicMock()
+        stale_dead_cur.execute.side_effect = RuntimeError("SSL SYSCALL error: EOF detected")
+        stale_dead_query.cursor.return_value = stale_dead_cur
+
+        healthy_conn = MagicMock(closed=0)
+        healthy_cur = MagicMock()
+        healthy_cur.fetchone.return_value = (1,)
+        healthy_conn.cursor.return_value = healthy_cur
+
+        mock_pool = MagicMock()
+        mock_pool.getconn.side_effect = [stale_closed, stale_dead_query, healthy_conn]
+
+        with patch.object(main, "connection_pool", mock_pool), \
+             patch.object(main, "DB_POOL_LIVENESS_ATTEMPTS", 3):
+            returned = main.get_db()
+
+        assert returned is healthy_conn
+        mock_pool.putconn.assert_any_call(stale_closed, close=True)
+        mock_pool.putconn.assert_any_call(stale_dead_query, close=True)
+        healthy_cur.execute.assert_called_once_with("SELECT 1;")
+        healthy_cur.close.assert_called_once()
+        healthy_conn.rollback.assert_called_once()
+
+    def test_get_db_returns_503_when_all_liveness_attempts_fail(self):
+        dead_conn = MagicMock(closed=1)
+        mock_pool = MagicMock()
+        mock_pool.getconn.return_value = dead_conn
+
+        with patch.object(main, "connection_pool", mock_pool), \
+             patch.object(main, "DB_POOL_LIVENESS_ATTEMPTS", 2):
+            with pytest.raises(main.HTTPException) as exc_info:
+                main.get_db()
+        assert exc_info.value.status_code == 503
+        assert mock_pool.putconn.call_count == 2
+
+    def test_opt_in_ipv4_and_bounded_connect_timeouts_preserve_tls_hosts(self, monkeypatch):
+        # Production default keeps PREFER_IPV4 disabled
+        monkeypatch.delenv("PREFER_IPV4", raising=False)
+        assert main._env_bool("PREFER_IPV4", False) is False
+
+        with patch.object(main, "PREFER_IPV4", False):
+            no_v4_kwargs = main._resolve_db_pool_kwargs("postgresql://user:pass@db.example.com:5432/app")
+        assert no_v4_kwargs["connect_timeout"] == main.DB_CONNECT_TIMEOUT_SECONDS
+        assert no_v4_kwargs["keepalives"] == 1
+        assert "hostaddr" not in no_v4_kwargs
+
+        fake_addr = [(2, 1, 6, "", ("203.0.113.10", 5432))]
+        with patch.object(main, "PREFER_IPV4", True), \
+             patch("main.socket.getaddrinfo", return_value=fake_addr):
+            v4_kwargs = main._resolve_db_pool_kwargs("postgresql://user:pass@db.example.com:5432/app")
+        assert v4_kwargs["host"] == "db.example.com"
+        assert v4_kwargs["hostaddr"] == "203.0.113.10"
+
+        with patch.object(main, "PREFER_IPV4", True), \
+             patch("main.httpx.HTTPTransport") as mock_transport, \
+             patch("main.httpx.Client") as mock_http_client, \
+             patch("main.Groq") as mock_groq:
+            main._build_groq_client()
+        mock_transport.assert_called_once_with(local_address="0.0.0.0")
+        assert mock_http_client.call_args.kwargs["timeout"].connect == main.GROQ_CONNECT_TIMEOUT_SECONDS
+        assert mock_groq.call_args.kwargs["timeout"] == main.GROQ_TIMEOUT_SECONDS
+
+        mock_session = MagicMock()
+        mock_auth_client = MagicMock()
+        mock_auth_client._token_verifier.request.session = mock_session
+        with patch("main.firebase_auth._get_client", return_value=mock_auth_client):
+            client_obj = main.firebase_auth._get_client(MagicMock())
+            client_obj._token_verifier.request.session.mount("https://", main._IPv4SourceAddressAdapter())
+        assert isinstance(mock_session.mount.call_args.args[1], main._IPv4SourceAddressAdapter)
