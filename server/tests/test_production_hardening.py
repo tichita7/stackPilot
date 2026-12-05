@@ -757,3 +757,49 @@ class TestStructuredAIReliability:
         assert plan_lim["files_to_modify"] == []
         assert "incomplete" in plan_lim["steps"][0].lower()
         assert "suggested alternative goal" in plan_lim["steps"][1].lower()
+
+    @patch("main.log_session")
+    @patch("main.fetch_repository_context")
+    @patch("main.client.chat.completions.create")
+    @patch("main.verify_firebase_token", return_value="uid_repo_goal_readonly")
+    def test_repository_copilot_readonly_goal_preserves_steps_without_alternative_goal(
+        self, mock_verify, mock_llm, mock_ctx, mock_log
+    ):
+        ctx_full = MagicMock(
+            is_empty=False,
+            tree_truncated=False,
+            selected_files={"client/src/firebase.js": "export const auth = {};", "server/main.py": "app = FastAPI()"},
+            readme_content="# StackPilot",
+            directory_tree=["README.md", "client/src/firebase.js", "server/main.py"],
+            all_file_paths={"README.md", "client/src/firebase.js", "server/main.py"},
+            languages={"Python": 1000, "JavaScript": 1000},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200,
+        )
+        ctx_full.to_prompt_context.return_value = "<repository_context>stackpilot</repository_context>"
+        mock_ctx.return_value = ctx_full
+        mock_llm.return_value = self._mock_choice_response(json.dumps({
+            "overview": "Full-stack app with Firebase auth.",
+            "tech_stack": ["FastAPI", "React", "Firebase"],
+            "important_files": ["client/src/firebase.js", "server/main.py"],
+            "quick_start": ["npm run dev"],
+            "developer_insights": {"architecture": "Split SPA + API", "routing": "React Router", "state_management": "React Hooks"},
+            "change_plan": {
+                "files_to_modify": [],
+                "steps": [
+                    "Inspect client/src/firebase.js to see Firebase client auth setup.",
+                    "Trace verify_firebase_token in server/main.py for backend ID token validation.",
+                ],
+            },
+        }))
+
+        res = make_post(
+            "/api/repository-copilot",
+            json_data={"id_token": "tok", "repo_url": "https://github.com/tichita7/stackPilot", "goal": "Find Auth Flow"},
+        )
+        assert res.status_code == 200
+        plan = res.json()["change_plan"]
+        assert plan["files_to_modify"] == []
+        assert len(plan["steps"]) == 2
+        assert all("suggested alternative goal" not in s.lower() for s in plan["steps"])

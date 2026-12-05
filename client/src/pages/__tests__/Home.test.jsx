@@ -166,6 +166,19 @@ describe("Home", () => {
     expect(
       screen.queryByText(/Sign up and get access to all tools immediately/i),
     ).not.toBeInTheDocument();
+
+    const modelQuestion = "What AI model does it use?";
+    await user.click(screen.getByText(modelQuestion));
+    expect(
+      screen.getByText(/GPT-OSS 20B/i, { selector: "span" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/OpenAI GPT-OSS 20B via Groq's inference engine/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByText(/OpenAI GPT-OSS 20B via Groq/i).length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/llama/i)).not.toBeInTheDocument();
   });
 
   it("routes unauthenticated clicks to sign-in and sign-up", async () => {

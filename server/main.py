@@ -1824,11 +1824,11 @@ CRITICAL RULES:
    - quick_start commands must be derived from scripts found in manifests (e.g. package.json scripts) or README instructions. If unverified, provide safe, minimal commands.
    - In developer_insights, if an architectural pattern (like routing or state management) is not evident from the provided code, explicitly state that it is not evident rather than guessing.
 3. CHANGE PLAN:
-   - Always provide a meaningful change_plan when a user goal is provided.
+   - Always provide a concrete, multi-step change_plan (3 to 5 specific steps) whether a custom user goal is supplied or an architectural overview is requested.
    - files_to_modify MUST contain ONLY concrete relative file paths from the provided repository files. Never invent file paths or implementation steps.
    - If the user's goal is to MODIFY or FIX, list the files that need changes and specific implementation steps.
-   - If the user's goal is to UNDERSTAND or ANALYZE, list the relevant files to inspect and investigation steps.
-   - If the goal is irrelevant or no matching functionality is observed: keep files_to_modify as [], never leave steps empty, never claim global absence if only a subset of files was inspected (state whether functionality was not observed in the inspected files/tree or whether evidence is incomplete due to truncated/unavailable files), and include a step suggesting a relevant alternative analysis goal grounded in this repository's observed stack.
+   - If the user's goal is to UNDERSTAND, TRACE, or ANALYZE (e.g., Find Auth Flow, Map DB Schema, or empty overview goal), keep files_to_modify as [] and provide 3 to 5 concrete inspection steps referencing actual observed files/modules and flows.
+   - Only if the goal is irrelevant to the repository or no matching functionality is observed: keep files_to_modify as [], explain clearly whether functionality was not observed in the inspected files/tree or whether evidence is incomplete due to truncated/unavailable files, and include a step suggesting a relevant alternative analysis goal grounded in this repository's observed stack.
    - The "steps" field MUST be an array of separate step strings without numbering prefixes (e.g. do not include "1.", "2.").
    - Each step must contain exactly one actionable step.
 4. FORMAT: Return ONLY the JSON object, no markdown code fences, no commentary."""
@@ -1919,26 +1919,24 @@ CRITICAL RULES:
                         if clean_s:
                             cleaned_steps.append(clean_s)
 
-                if isinstance(req.goal, str) and req.goal.strip() and not cp["files_to_modify"]:
+                if isinstance(req.goal, str) and req.goal.strip() and not cleaned_steps:
                     stack_label = ", ".join(raw_data.get("tech_stack")[:3]) if raw_data.get("tech_stack") else "detected repository technologies"
                     evidence_limited = bool(
                         getattr(ctx, "tree_truncated", False)
                         or not getattr(ctx, "selected_files", None)
                         or len(getattr(ctx, "all_file_paths", set()) or set()) > len(getattr(ctx, "selected_files", {}) or {})
                     )
-                    if not cleaned_steps:
-                        if evidence_limited:
-                            cleaned_steps.append(
-                                "Evidence for this goal is incomplete because only a bounded subset of repository files and paths was inspected."
-                            )
-                        else:
-                            cleaned_steps.append(
-                                "No files or components matching this goal were found in the inspected repository structure and retrieved source files."
-                            )
-                    if not any("alternative goal" in s.lower() for s in cleaned_steps):
+                    if evidence_limited:
                         cleaned_steps.append(
-                            f"Suggested alternative goal: Ask for an architectural overview, entry-point flow, or component breakdown focused on {stack_label}."
+                            "Evidence for this goal is incomplete because only a bounded subset of repository files and paths was inspected."
                         )
+                    else:
+                        cleaned_steps.append(
+                            "No files or components matching this goal were found in the inspected repository structure and retrieved source files."
+                        )
+                    cleaned_steps.append(
+                        f"Suggested alternative goal: Ask for an architectural overview, entry-point flow, or component breakdown focused on {stack_label}."
+                    )
 
                 cp["steps"] = cleaned_steps
 
