@@ -702,8 +702,8 @@ const Home = () => {
           >
             <div style={{ display: "flex", gap: 16 }}>
               {[
-                ["LLaMA 3.3", "#4ade80"],
-                ["70B", "#f97316"],
+                ["GPT-OSS 20B", "#4ade80"],
+                ["OpenAI", "#f97316"],
                 ["Groq", "#818cf8"],
               ].map(([label, color]) => (
                 <span
@@ -1018,8 +1018,8 @@ const Home = () => {
           {[
             {
               tag: "01 — Speed",
-              title: "Under 1s responses.",
-              desc: "Powered by Groq's LPU inference engine. LLaMA 3.3 70B running faster than any GPU cluster you've seen.",
+              title: "Low-latency inference.",
+              desc: "Powered by OpenAI GPT-OSS 20B via Groq with schema-enforced structured responses.",
             },
             {
               tag: "02 — Focus",
@@ -1124,7 +1124,7 @@ const Home = () => {
             },
             {
               q: "What AI model does it use?",
-              a: "LLaMA 3.3 70B served via Groq's LPU inference. It's one of the fastest and most capable open models available.",
+              a: "OpenAI GPT-OSS 20B via Groq's inference engine, paired with strict JSON schema validation for reliable developer workflows.",
             },
             {
               q: "Do I need my own API key?",

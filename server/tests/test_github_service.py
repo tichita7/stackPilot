@@ -862,3 +862,37 @@ class TestGitHubServiceHighRiskFailurePaths:
             assert res_unsafe.status_code == 301
             assert client_unsafe.last_failure_type == "invalid_url"
             mock_get.assert_called_once()
+
+    def test_tree_preview_balances_top_level_folders_and_deprioritizes_dotfiles(self):
+        from github_service import _build_tree_preview
+
+        paths = (
+            [f".github/workflows/ci_{i}.yml" for i in range(6)]
+            + [f"client/src/comp_{i}.jsx" for i in range(25)]
+            + ["server/main.py", "server/migrate_metrics_columns.py", "README.md"]
+        )
+        preview = _build_tree_preview(paths, limit=10)
+        assert len(preview) == 10
+        assert "README.md" in preview
+        assert "client/src/comp_0.jsx" in preview
+        assert "server/main.py" in preview
+        assert "server/migrate_metrics_columns.py" in preview
+        # Hidden dotfolder appears after non-dot buckets within each round-robin pass
+        assert preview.index("server/main.py") < preview.index(".github/workflows/ci_0.yml")
+        assert preview.index("client/src/comp_0.jsx") < preview.index(".github/workflows/ci_0.yml")
+
+    def test_goal_keyword_expansion_matches_short_db_token_and_schema_files(self):
+        from github_service import extract_goal_keywords
+
+        keywords = extract_goal_keywords("Map DB Schema")
+        assert {"db", "schema", "database", "migrate", "migration", "sql"} <= keywords
+
+        tree = [
+            {"path": "package.json", "type": "blob", "size": 500},
+            {"path": "client/src/App.jsx", "type": "blob", "size": 1200},
+            {"path": "server/main.py", "type": "blob", "size": 5000},
+            {"path": "server/migrate_metrics_columns.py", "type": "blob", "size": 2500},
+        ]
+        selected = select_files_from_tree(tree, goal="Map DB Schema", max_files=3)
+        assert "server/migrate_metrics_columns.py" in selected
+        assert selected[0] == "package.json"

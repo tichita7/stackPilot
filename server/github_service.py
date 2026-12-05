@@ -119,12 +119,22 @@ ENTRYPOINT_PATTERNS: List[str] = [
     "pages/_app.tsx", "app/layout.tsx", "app/page.tsx",
 ]
 
-# Stopwords for goal keyword extraction
+# Stopwords and domain keyword aliases for goal keyword extraction
 GOAL_STOPWORDS: Set[str] = {
     "the", "and", "for", "with", "from", "that", "this", "how", "what",
     "where", "can", "map", "find", "code", "repo", "repository", "file",
     "files", "project", "analyze", "explain", "understand", "show", "give",
-    "list", "want", "need", "like", "into", "over", "about",
+    "list", "want", "need", "like", "into", "over", "about", "flow",
+}
+
+GOAL_SHORT_TOKENS: Set[str] = {"db", "ui", "ci"}
+
+GOAL_SYNONYMS: Dict[str, Set[str]] = {
+    "db": {"database", "sql", "schema", "migrate", "migration", "model", "models"},
+    "schema": {"database", "sql", "migrate", "migration", "model", "models"},
+    "database": {"sql", "schema", "migrate", "migration", "model", "models"},
+    "auth": {"authentication", "firebase", "login", "signin", "signup", "token"},
+    "authentication": {"auth", "firebase", "login", "signin", "signup", "token"},
 }
 
 
@@ -361,11 +371,48 @@ def is_excluded_file(path: str, size: Optional[int] = None) -> bool:
 
 
 def extract_goal_keywords(goal: str) -> Set[str]:
-    """Extracts lowercase keywords from the user's goal string, filtering common stopwords."""
+    """Extracts lowercase keywords (plus bounded domain aliases) from the user's goal."""
     if not goal or not isinstance(goal, str):
         return set()
-    tokens = re.findall(r"[a-zA-Z0-9]{3,}", goal.lower())
-    return {t for t in tokens if t not in GOAL_STOPWORDS}
+    tokens = re.findall(r"[a-zA-Z0-9]{2,}", goal.lower())
+    base_keywords = {
+        t for t in tokens
+        if t not in GOAL_STOPWORDS and (len(t) >= 3 or t in GOAL_SHORT_TOKENS)
+    }
+    expanded = set(base_keywords)
+    for kw in base_keywords:
+        if kw in GOAL_SYNONYMS:
+            expanded.update(GOAL_SYNONYMS[kw])
+    return expanded
+
+
+def _build_tree_preview(blob_paths: List[str], limit: int = MAX_TREE_PREVIEW_PATHS) -> List[str]:
+    """Selects a balanced directory preview across top-level folders within MAX_TREE_PREVIEW_PATHS."""
+    if len(blob_paths) <= limit or limit <= 0:
+        return blob_paths[:limit]
+
+    buckets: Dict[str, List[str]] = {}
+    for path in blob_paths:
+        top = path.split("/", 1)[0] if "/" in path else ""
+        buckets.setdefault(top, []).append(path)
+
+    # Prefer source/docs buckets ahead of hidden/CI dotfolders when slicing preview
+    ordered_keys = sorted(buckets.keys(), key=lambda k: (k.startswith("."), k))
+    preview: List[str] = []
+    idx = 0
+    while len(preview) < limit:
+        added_this_round = False
+        for key in ordered_keys:
+            items = buckets[key]
+            if idx < len(items):
+                preview.append(items[idx])
+                added_this_round = True
+                if len(preview) >= limit:
+                    break
+        if not added_this_round:
+            break
+        idx += 1
+    return preview
 
 
 def select_files_from_tree(
@@ -774,7 +821,7 @@ def fetch_repository_context(
                         raw_tree = raw_tree[:MAX_TREE_ENTRIES]
                     tree_entries = [e for e in raw_tree if isinstance(e, dict)]
                     blob_paths = [e["path"] for e in tree_entries if e.get("type") == "blob" and isinstance(e.get("path"), str)]
-                    context.directory_tree = blob_paths[:MAX_TREE_PREVIEW_PATHS]
+                    context.directory_tree = _build_tree_preview(blob_paths, MAX_TREE_PREVIEW_PATHS)
                     context.all_file_paths = set(blob_paths)
         except Exception:
             tree_entries = []
