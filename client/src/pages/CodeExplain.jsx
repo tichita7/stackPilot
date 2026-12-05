@@ -1,9 +1,18 @@
-import React, { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../firebase";
 import NavLogo from "../components/NavLogo";
 import CustomUserMenu from "../components/CustomUserMenu";
 import { useNavigate } from "react-router-dom";
+
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oom6.onrender.com";
+
+class SafeToolError extends Error {}
+
+const getAuthUid = (user) =>
+  user && typeof user.uid === "string" && user.uid.trim().length > 0
+    ? user.uid
+    : null;
 
 const CodeExplain = () => {
   const [user, setUser] = useState(null);
@@ -15,11 +24,67 @@ const CodeExplain = () => {
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
   const [activeTab, setActiveTab] = useState("overview");
+  const isMountedRef = useRef(false);
+  const activeRequestRef = useRef(null);
+  const requestCounterRef = useRef(0);
+  const authSessionRef = useRef(1);
+  const authUidRef = useRef(undefined);
+  const lastContentOwnerUidRef = useRef(undefined);
+
+  useLayoutEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const active = activeRequestRef.current;
+      if (active) {
+        activeRequestRef.current = null;
+        active.controller.abort();
+      }
+    };
+  }, []);
 
   useEffect(() => {
+    let isActiveSubscription = true;
     document.title = "StackPilot - Code Explain";
-    const unsub = onAuthStateChanged(auth, setUser);
-    return () => unsub();
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      if (!isActiveSubscription || !isMountedRef.current) return;
+      const nextUid = getAuthUid(nextUser);
+      const resetForSessionChange = () => {
+        authSessionRef.current += 1;
+        const active = activeRequestRef.current;
+        if (active) {
+          activeRequestRef.current = null;
+          active.controller.abort();
+        }
+        lastContentOwnerUidRef.current = undefined;
+        setLoading(false);
+        setResult(null);
+        setError(null);
+        setActiveTab("overview");
+      };
+
+      if (authUidRef.current === undefined) {
+        authUidRef.current = nextUid;
+        const activeMismatch = Boolean(
+          activeRequestRef.current &&
+            activeRequestRef.current.ownerUid !== nextUid,
+        );
+        const contentMismatch =
+          lastContentOwnerUidRef.current !== undefined &&
+          lastContentOwnerUidRef.current !== nextUid;
+        if (activeMismatch || contentMismatch) {
+          resetForSessionChange();
+        }
+      } else if (authUidRef.current !== nextUid) {
+        authUidRef.current = nextUid;
+        resetForSessionChange();
+      }
+      setUser(nextUser);
+    });
+    return () => {
+      isActiveSubscription = false;
+      unsub();
+    };
   }, []);
 
   const F = { fontFamily: "'DM Mono', monospace" };
@@ -29,23 +94,67 @@ const CodeExplain = () => {
   const INK2 = "#c4ccc9";
   const BORDER = "#2a2a28";
   const TECH_BLUE = "#00d2ff";
-  const SUCCESS_GREEN = "#4ade80";
   const PURPLE_ACCENT = "#d86ce6";
 
   const handleAnalyze = async (e) => {
     e?.preventDefault();
-    if (!code) return;
+    if (activeRequestRef.current !== null) return;
 
+    if (!code || !code.trim()) {
+      lastContentOwnerUidRef.current = getAuthUid(auth.currentUser);
+      setResult(null);
+      setError("Source code is required.");
+      return;
+    }
+
+    const requestUser = auth.currentUser;
+    const ownerUid = getAuthUid(requestUser);
+    if (!requestUser || !ownerUid) {
+      lastContentOwnerUidRef.current = ownerUid;
+      setResult(null);
+      setError("Authentication required. Please sign in to use this tool.");
+      return;
+    }
+
+    const requestId = ++requestCounterRef.current;
+    const sessionId = authSessionRef.current;
+    const controller = new AbortController();
+
+    const isRequestCurrent = () =>
+      isMountedRef.current &&
+      activeRequestRef.current?.requestId === requestId &&
+      authSessionRef.current === sessionId &&
+      !controller.signal.aborted &&
+      getAuthUid(auth.currentUser) === ownerUid;
+
+    activeRequestRef.current = {
+      requestId,
+      sessionId,
+      ownerUid,
+      controller,
+    };
+    lastContentOwnerUidRef.current = ownerUid;
     setLoading(true);
     setError(null);
     setResult(null);
 
     try {
-      const idToken = auth.currentUser
-        ? await auth.currentUser.getIdToken()
-        : "";
+      let idToken = "";
+      try {
+        idToken = await requestUser.getIdToken();
+      } catch {
+        if (!isRequestCurrent()) return;
+        throw new SafeToolError("Unable to verify your session. Please sign in again.");
+      }
+
+      if (!isRequestCurrent()) return;
+
+      if (typeof idToken !== "string" || !idToken.trim()) {
+        throw new SafeToolError("Authentication required. Please sign in again.");
+      }
+
       const response = await fetch(
-        "https://stackpilot-oom6.onrender.com/api/code-explain",
+        `${API_BASE_URL}/api/code-explain`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -54,18 +163,137 @@ const CodeExplain = () => {
             language: language || "Auto-detect",
             id_token: idToken,
           }),
+          signal: controller.signal,
         },
       );
 
-      if (!response.ok) throw new Error("Backend connection failed.");
-      const data = await response.json();
+      if (!isRequestCurrent()) return;
 
+      if (!response.ok) {
+        const errData = await response.json().catch(() => null);
+        if (!isRequestCurrent()) return;
+        if (response.status === 401) {
+          const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+          const ALLOWED_AUTH_MESSAGES = [
+            "Authentication token required. Please sign in.",
+            "Firebase token has expired. Please sign in again.",
+            "Invalid Firebase token.",
+            "Invalid Firebase token: missing UID.",
+            "Token verification unavailable.",
+          ];
+          if (ALLOWED_AUTH_MESSAGES.includes(detail)) {
+            throw new SafeToolError(detail);
+          }
+          throw new SafeToolError("Your session has expired or is invalid. Please sign in again.");
+        }
+        if (
+          response.status === 503 &&
+          (errData?.detail === "Authentication verification temporarily unavailable." ||
+            errData?.detail === "Service is currently busy handling AI requests. Please try again shortly.")
+        ) {
+          throw new SafeToolError(errData.detail);
+        }
+        const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+        if (response.status === 400) {
+          if (
+            detail === "Source code is required." ||
+            detail === "Invalid language specification."
+          ) {
+            throw new SafeToolError(detail);
+          }
+          throw new SafeToolError("Source code is required.");
+        }
+        if (
+          response.status === 413 &&
+          (detail === "Source code exceeds the maximum allowed length." ||
+            detail === "Request payload exceeds the maximum allowed size.")
+        ) {
+          throw new SafeToolError(detail);
+        }
+        if (
+          response.status === 429 &&
+          detail === "Rate limit exceeded. Please wait a moment and try again."
+        ) {
+          throw new SafeToolError(detail);
+        }
+        if (response.status === 502) {
+          if (detail === "Unable to generate a valid code explanation. Please try again.") {
+            throw new SafeToolError(detail);
+          }
+          throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
+        }
+        if (response.status === 500) {
+          if (detail === "Code explanation service temporarily unavailable.") {
+            throw new SafeToolError(detail);
+          }
+          throw new SafeToolError("Code explanation service temporarily unavailable.");
+        }
+        throw new SafeToolError("Backend connection failed.");
+      }
+
+      const data = await response.json().catch(() => null);
+      if (!isRequestCurrent()) return;
+
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        throw new SafeToolError("Backend connection failed.");
+      }
+
+      // Backward-compatibility: legacy HTTP 200 failure check
+      if (
+        typeof data.summary === "string" &&
+        data.summary.trim() === "Unable to compile structural breakdown"
+      ) {
+        throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
+      }
+
+      // Validate fields consumed by React:
+      if (typeof data.summary !== "string" || !data.summary.trim()) {
+        throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
+      }
+
+      if (
+        !Array.isArray(data.breakdown) ||
+        !data.breakdown.every((item) => typeof item === "string")
+      ) {
+        throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
+      }
+
+      if (
+        !data.complexity ||
+        typeof data.complexity !== "object" ||
+        Array.isArray(data.complexity) ||
+        typeof data.complexity.time !== "string" ||
+        typeof data.complexity.space !== "string"
+      ) {
+        throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
+      }
+
+      if (
+        !Array.isArray(data.improvements) ||
+        !data.improvements.every((item) => typeof item === "string")
+      ) {
+        throw new SafeToolError("Unable to generate a valid code explanation. Please try again.");
+      }
+
+      if (!isRequestCurrent()) return;
+      lastContentOwnerUidRef.current = ownerUid;
       setResult(data);
       setActiveTab("overview");
     } catch (err) {
-      setError(err.message);
+      if (!isRequestCurrent()) return;
+      lastContentOwnerUidRef.current = ownerUid;
+      setError(
+        err instanceof SafeToolError
+          ? err.message
+          : "Backend connection failed.",
+      );
     } finally {
-      setLoading(false);
+      if (activeRequestRef.current?.requestId === requestId) {
+        activeRequestRef.current = null;
+        if (isMountedRef.current) {
+          setLoading(false);
+        }
+      }
     }
   };
 
@@ -201,6 +429,7 @@ const CodeExplain = () => {
             {/* Language Dropdown */}
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
               <select
+                aria-label="Programming language"
                 value={language}
                 onChange={(e) => setLanguage(e.target.value)}
                 style={{
@@ -236,6 +465,7 @@ const CodeExplain = () => {
             {/* Code Textarea */}
             <div style={{ position: "relative" }}>
               <textarea
+                aria-label="Source code"
                 placeholder="// Paste your raw code here..."
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
@@ -302,6 +532,7 @@ const CodeExplain = () => {
           </form>
           {error && (
             <div
+              role="alert"
               style={{ ...F, fontSize: 12, color: "#ff5f57", marginTop: 16 }}
             >
               Error: {error}
@@ -405,7 +636,7 @@ const CodeExplain = () => {
                             fontWeight: 800,
                           }}
                         >
-                          0{idx + 1}
+                          {String(idx + 1).padStart(2, "0")}
                         </div>
                         <div
                           style={{

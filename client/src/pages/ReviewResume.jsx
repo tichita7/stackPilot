@@ -1,10 +1,28 @@
-import React, { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../firebase";
 
 import NavLogo from "../components/NavLogo";
 import CustomUserMenu from "../components/CustomUserMenu";
 import { useNavigate } from "react-router-dom";
+
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oom6.onrender.com";
+
+class SafeToolError extends Error {}
+
+const getAuthUid = (user) =>
+  user && typeof user.uid === "string" && user.uid.trim().length > 0
+    ? user.uid
+    : null;
+
+const isPdfFile = (candidate) =>
+  Boolean(
+    candidate &&
+      candidate instanceof Blob &&
+      ((typeof candidate.name === "string" &&
+        candidate.name.trim().toLowerCase().endsWith(".pdf")) ||
+        candidate.type === "application/pdf"),
+  );
 
 const ReviewResume = () => {
   const [user, setUser] = useState(null);
@@ -15,56 +33,301 @@ const ReviewResume = () => {
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
   const [activeTab, setActiveTab] = useState("overview");
+  const isMountedRef = useRef(false);
+  const activeRequestRef = useRef(null);
+  const requestCounterRef = useRef(0);
+  const authSessionRef = useRef(1);
+  const authUidRef = useRef(undefined);
+  const lastContentOwnerUidRef = useRef(undefined);
+  const fileInputRef = useRef(null);
 
   const F = { fontFamily: "'DM Mono', monospace" };
   const BG = "#252523";
   const PANEL_BG = "#1c1c1a";
   const INK = "#efefdc";
-  const INK2 = "#c4ccc9";
   const BORDER = "#2a2a28";
-  const TECH_BLUE = "#00d2ff";
-  const SUCCESS_GREEN = "#4ade80";
   const GOLD_ACCENT = "#eab308";
 
+  useLayoutEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const active = activeRequestRef.current;
+      if (active) {
+        activeRequestRef.current = null;
+        active.controller.abort();
+      }
+    };
+  }, []);
+
   useEffect(() => {
+    let isActiveSubscription = true;
     document.title = "StackPilot - Review Resume";
-    const unsub = onAuthStateChanged(auth, setUser);
-    return () => unsub();
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      if (!isActiveSubscription || !isMountedRef.current) return;
+      const nextUid = getAuthUid(nextUser);
+      const resetForSessionChange = () => {
+        authSessionRef.current += 1;
+        const active = activeRequestRef.current;
+        if (active) {
+          activeRequestRef.current = null;
+          active.controller.abort();
+        }
+        lastContentOwnerUidRef.current = undefined;
+        setFile(null);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = "";
+        }
+        setLoading(false);
+        setResult(null);
+        setError(null);
+        setActiveTab("overview");
+      };
+
+      if (authUidRef.current === undefined) {
+        authUidRef.current = nextUid;
+        const activeMismatch = Boolean(
+          activeRequestRef.current &&
+            activeRequestRef.current.ownerUid !== nextUid,
+        );
+        const contentMismatch =
+          lastContentOwnerUidRef.current !== undefined &&
+          lastContentOwnerUidRef.current !== nextUid;
+        if (activeMismatch || contentMismatch) {
+          resetForSessionChange();
+        }
+      } else if (authUidRef.current !== nextUid) {
+        authUidRef.current = nextUid;
+        resetForSessionChange();
+      }
+      setUser(nextUser);
+    });
+    return () => {
+      isActiveSubscription = false;
+      unsub();
+    };
   }, []);
 
   const handleUpload = async (e) => {
     e?.preventDefault();
-    if (!file) return;
+    if (activeRequestRef.current !== null) return;
 
+    if (!file) {
+      lastContentOwnerUidRef.current = getAuthUid(auth.currentUser);
+      setResult(null);
+      setError("Please select a PDF resume to analyze.");
+      return;
+    }
+
+    if (!isPdfFile(file)) {
+      lastContentOwnerUidRef.current = getAuthUid(auth.currentUser);
+      setResult(null);
+      setError("Unable to process this PDF. Please upload a valid, readable PDF document.");
+      return;
+    }
+
+    const requestUser = auth.currentUser;
+    const ownerUid = getAuthUid(requestUser);
+    if (!requestUser || !ownerUid) {
+      lastContentOwnerUidRef.current = ownerUid;
+      setResult(null);
+      setError("Authentication required. Please sign in to use this tool.");
+      return;
+    }
+
+    const requestId = ++requestCounterRef.current;
+    const sessionId = authSessionRef.current;
+    const controller = new AbortController();
+
+    const isRequestCurrent = () =>
+      isMountedRef.current &&
+      activeRequestRef.current?.requestId === requestId &&
+      authSessionRef.current === sessionId &&
+      !controller.signal.aborted &&
+      getAuthUid(auth.currentUser) === ownerUid;
+
+    activeRequestRef.current = {
+      requestId,
+      sessionId,
+      ownerUid,
+      controller,
+    };
+    lastContentOwnerUidRef.current = ownerUid;
     setLoading(true);
     setError(null);
     setResult(null);
 
     try {
-      const idToken = auth.currentUser
-        ? await auth.currentUser.getIdToken()
-        : "";
-      const formData = new FormData(); // ✅ formData after idToken
+      let idToken = "";
+      try {
+        idToken = await requestUser.getIdToken();
+      } catch {
+        if (!isRequestCurrent()) return;
+        throw new SafeToolError("Unable to verify your session. Please sign in again.");
+      }
+
+      if (!isRequestCurrent()) return;
+
+      if (typeof idToken !== "string" || !idToken.trim()) {
+        throw new SafeToolError("Authentication required. Please sign in again.");
+      }
+
+      const formData = new FormData();
       formData.append("file", file);
       formData.append("id_token", idToken);
 
       const response = await fetch(
-        "https://stackpilot-oom6.onrender.com/api/review-resume",
+        `${API_BASE_URL}/api/review-resume`,
         {
           method: "POST",
           body: formData,
+          signal: controller.signal,
         },
       );
 
-      if (!response.ok) throw new Error("Resume parsing service unavailable.");
-      const data = await response.json();
+      if (!isRequestCurrent()) return;
 
+      if (!response.ok) {
+        const errData = await response.json().catch(() => null);
+        if (!isRequestCurrent()) return;
+        if (response.status === 401) {
+          const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+          const ALLOWED_AUTH_MESSAGES = [
+            "Authentication token required. Please sign in.",
+            "Firebase token has expired. Please sign in again.",
+            "Invalid Firebase token.",
+            "Invalid Firebase token: missing UID.",
+            "Token verification unavailable.",
+          ];
+          if (ALLOWED_AUTH_MESSAGES.includes(detail)) {
+            throw new SafeToolError(detail);
+          }
+          throw new SafeToolError("Your session has expired or is invalid. Please sign in again.");
+        }
+        if (
+          response.status === 503 &&
+          (errData?.detail === "Authentication verification temporarily unavailable." ||
+            errData?.detail === "Service is currently busy handling AI requests. Please try again shortly.")
+        ) {
+          throw new SafeToolError(errData.detail);
+        }
+        if (response.status === 400) {
+          const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+          if (
+            detail === "Invalid or unreadable PDF document." ||
+            detail === "Password-protected PDF documents are not supported." ||
+            detail === "PDF document contains no readable text. Please upload a text-based PDF." ||
+            detail === "PDF document exceeds the maximum allowed page limit." ||
+            detail === "This document does not appear to be a resume. Please upload a valid resume PDF."
+          ) {
+            throw new SafeToolError(detail);
+          }
+          throw new SafeToolError("Unable to process this PDF. Please upload a valid, readable PDF document.");
+        }
+        if (
+          response.status === 413 &&
+          (errData?.detail === "PDF file exceeds the maximum allowed size." ||
+            errData?.detail === "Request payload exceeds the maximum allowed size.")
+        ) {
+          throw new SafeToolError(errData.detail);
+        }
+        if (
+          response.status === 429 &&
+          errData?.detail === "Rate limit exceeded. Please wait a moment and try again."
+        ) {
+          throw new SafeToolError(errData.detail);
+        }
+        if (response.status === 502) {
+          const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+          if (detail === "Unable to generate a valid resume analysis. Please try again.") {
+            throw new SafeToolError(detail);
+          }
+          throw new SafeToolError("Unable to generate a valid resume analysis. Please try again.");
+        }
+        if (response.status === 500) {
+          const detail = typeof errData?.detail === "string" ? errData.detail.trim() : "";
+          if (detail === "Resume analysis service temporarily unavailable.") {
+            throw new SafeToolError(detail);
+          }
+          throw new SafeToolError("Resume analysis service temporarily unavailable.");
+        }
+        throw new SafeToolError("Resume parsing service unavailable.");
+      }
+
+      const data = await response.json().catch(() => null);
+      if (!isRequestCurrent()) return;
+
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        throw new SafeToolError("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      // Backward-compatibility: legacy HTTP 200 failure payload check
+      if (
+        data.score === 0 &&
+        Array.isArray(data.strengths) &&
+        data.strengths.length === 0 &&
+        Array.isArray(data.keywords) &&
+        data.keywords.length === 0 &&
+        Array.isArray(data.improvements) &&
+        data.improvements.length === 1 &&
+        typeof data.improvements[0] === "string" &&
+        data.improvements[0] === "Processing failed cleanly. Retrying required."
+      ) {
+        throw new SafeToolError("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      // Validate numeric score (finite number in [0, 100])
+      if (
+        typeof data.score !== "number" ||
+        Number.isNaN(data.score) ||
+        !Number.isFinite(data.score) ||
+        data.score < 0 ||
+        data.score > 100
+      ) {
+        throw new SafeToolError("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      // Validate string arrays
+      if (
+        !Array.isArray(data.strengths) ||
+        !data.strengths.every((item) => typeof item === "string")
+      ) {
+        throw new SafeToolError("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      if (
+        !Array.isArray(data.improvements) ||
+        !data.improvements.every((item) => typeof item === "string")
+      ) {
+        throw new SafeToolError("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      if (
+        !Array.isArray(data.keywords) ||
+        !data.keywords.every((item) => typeof item === "string")
+      ) {
+        throw new SafeToolError("Unable to generate a valid resume analysis. Please try again.");
+      }
+
+      if (!isRequestCurrent()) return;
+      lastContentOwnerUidRef.current = ownerUid;
       setResult(data);
       setActiveTab("overview");
     } catch (err) {
-      setError(err.message);
+      if (!isRequestCurrent()) return;
+      lastContentOwnerUidRef.current = ownerUid;
+      setError(
+        err instanceof SafeToolError
+          ? err.message
+          : "Resume parsing service unavailable.",
+      );
     } finally {
-      setLoading(false);
+      if (activeRequestRef.current?.requestId === requestId) {
+        activeRequestRef.current = null;
+        if (isMountedRef.current) {
+          setLoading(false);
+        }
+      }
     }
   };
 
@@ -193,9 +456,11 @@ const ReviewResume = () => {
               >
                 {file ? file.name : "Click to upload PDF Resume"}
                 <input
+                  ref={fileInputRef}
                   type="file"
+                  aria-label="Resume PDF"
                   accept=".pdf"
-                  onChange={(e) => setFile(e.target.files[0])}
+                  onChange={(e) => setFile(e.target.files?.[0] || null)}
                   style={{ display: "none" }}
                 />
               </label>
@@ -222,6 +487,7 @@ const ReviewResume = () => {
           </form>
           {error && (
             <div
+              role="alert"
               style={{ ...F, fontSize: 12, color: "#ff5f57", marginTop: 16 }}
             >
               {error}

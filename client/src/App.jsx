@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "./firebase";
@@ -12,11 +12,18 @@ import CodeExplain from "./pages/CodeExplain";
 import ReviewResume from "./pages/ReviewResume";
 import RepositoryCopilot from "./pages/RepositoryCopilot";
 
+const getAuthUid = (user) =>
+  user && typeof user.uid === "string" && user.uid.trim().length > 0
+    ? user.uid
+    : null;
+
 const ProtectedRoute = ({ user, loaded, children }) => {
   const location = useLocation();
   if (!loaded)
     return (
       <div
+        role="status"
+        aria-live="polite"
         style={{
           display: "flex",
           justifyContent: "center",
@@ -27,7 +34,7 @@ const ProtectedRoute = ({ user, loaded, children }) => {
         <span>Loading...</span>
       </div>
     );
-  if (!user)
+  if (!getAuthUid(user))
     return <Navigate to="/sign-in" state={{ from: location }} replace />;
   return children;
 };
@@ -37,11 +44,16 @@ const App = () => {
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
+    let isActive = true;
     const unsub = onAuthStateChanged(auth, (u) => {
+      if (!isActive) return;
       setUser(u);
       setLoaded(true);
     });
-    return () => unsub();
+    return () => {
+      isActive = false;
+      unsub();
+    };
   }, []);
 
   return (
@@ -93,7 +105,7 @@ const App = () => {
         }
       />
       {/* FALLBACK */}
-      <Route path="*" element={<Navigate to="/" />} />
+      <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
 };

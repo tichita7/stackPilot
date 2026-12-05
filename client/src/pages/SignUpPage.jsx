@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import {
   createUserWithEmailAndPassword,
@@ -7,6 +7,27 @@ import {
 } from "firebase/auth";
 import { auth, googleProvider, githubProvider } from "../firebase";
 import NavLogo from "../components/NavLogo";
+
+const AUTH_ERROR_MESSAGES = {
+  "auth/email-already-in-use": "An account with this email already exists.",
+  "auth/invalid-email": "Invalid email address.",
+  "auth/weak-password": "Password must be at least 6 characters.",
+  "auth/too-many-requests": "Too many attempts. Please try again later.",
+  "auth/popup-closed-by-user": "Sign-up popup was closed before completing.",
+  "auth/cancelled-popup-request": "Sign-up request was cancelled. Please try again.",
+  "auth/popup-blocked": "Sign-up popup was blocked by your browser. Please allow popups and try again.",
+  "auth/account-exists-with-different-credential":
+    "An account already exists with this email using a different sign-in method.",
+  "auth/network-request-failed": "Network error. Please check your connection and try again.",
+};
+
+const getAuthErrorMessage = (err, fallback) => {
+  const code = err && typeof err === "object" ? err.code : null;
+  if (typeof code === "string" && AUTH_ERROR_MESSAGES[code]) {
+    return AUTH_ERROR_MESSAGES[code];
+  }
+  return fallback;
+};
 
 const BG = "#252523";
 const PANEL = "#1c1c1a";
@@ -100,12 +121,28 @@ const SignUpPage = () => {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [oauthLoading, setOauthLoading] = useState("");
+  const isMountedRef = useRef(false);
+  const submittingRef = useRef(false);
   const navigate = useNavigate();
+
+  useLayoutEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      submittingRef.current = false;
+    };
+  }, []);
 
   const handleSignUp = async (e) => {
     e.preventDefault();
-    setError("");
+    if (submittingRef.current) return;
 
+    const trimmedEmail = email.trim();
+    const trimmedName = name.trim();
+    if (!trimmedEmail) {
+      setError("Please enter your email address.");
+      return;
+    }
     if (password !== confirmPassword) {
       setError("Passwords do not match.");
       return;
@@ -115,39 +152,52 @@ const SignUpPage = () => {
       return;
     }
 
+    submittingRef.current = true;
+    setError("");
     setLoading(true);
     try {
-      const cred = await createUserWithEmailAndPassword(auth, email, password);
-      if (name.trim()) {
-        await updateProfile(cred.user, { displayName: name.trim() });
+      const cred = await createUserWithEmailAndPassword(
+        auth,
+        trimmedEmail,
+        password,
+      );
+      if (trimmedName && cred?.user) {
+        await updateProfile(cred.user, { displayName: trimmedName });
       }
+      if (!isMountedRef.current) return;
       navigate("/ai", { replace: true });
     } catch (err) {
-      if (err.code === "auth/email-already-in-use") {
-        setError("An account with this email already exists.");
-      } else if (err.code === "auth/invalid-email") {
-        setError("Invalid email address.");
-      } else {
-        setError(err.message || "Could not create account. Please try again.");
-      }
+      if (!isMountedRef.current) return;
+      setError(
+        getAuthErrorMessage(err, "Could not create account. Please try again."),
+      );
     } finally {
-      setLoading(false);
+      submittingRef.current = false;
+      if (isMountedRef.current) setLoading(false);
     }
   };
 
   const handleOAuth = async (provider) => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     const p = provider === "google" ? googleProvider : githubProvider;
     setOauthLoading(provider);
     setError("");
     try {
       await signInWithPopup(auth, p);
+      if (!isMountedRef.current) return;
       navigate("/ai", { replace: true });
     } catch (err) {
+      if (!isMountedRef.current) return;
       setError(
-        err.message || `Could not sign up with ${provider}. Please try again.`,
+        getAuthErrorMessage(
+          err,
+          `Could not sign up with ${provider === "google" ? "Google" : "GitHub"}. Please try again.`,
+        ),
       );
     } finally {
-      setOauthLoading("");
+      submittingRef.current = false;
+      if (isMountedRef.current) setOauthLoading("");
     }
   };
 
@@ -237,7 +287,7 @@ const SignUpPage = () => {
         >
           <button
             onClick={() => handleOAuth("github")}
-            disabled={!!oauthLoading}
+            disabled={loading || !!oauthLoading}
             style={{
               ...oauthBtnStyle,
               opacity: oauthLoading === "github" ? 0.6 : 1,
@@ -258,7 +308,7 @@ const SignUpPage = () => {
           </button>
           <button
             onClick={() => handleOAuth("google")}
-            disabled={!!oauthLoading}
+            disabled={loading || !!oauthLoading}
             style={{
               ...oauthBtnStyle,
               opacity: oauthLoading === "google" ? 0.6 : 1,
@@ -298,12 +348,16 @@ const SignUpPage = () => {
         {/* Form */}
         <form
           onSubmit={handleSignUp}
+          noValidate
           style={{ display: "flex", flexDirection: "column", gap: 14 }}
         >
           {/* Name */}
           <div>
-            <label style={labelStyle}>Full Name</label>
+            <label htmlFor="signup-name" style={labelStyle}>
+              Full Name
+            </label>
             <input
+              id="signup-name"
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -316,8 +370,11 @@ const SignUpPage = () => {
 
           {/* Email */}
           <div>
-            <label style={labelStyle}>Email</label>
+            <label htmlFor="signup-email" style={labelStyle}>
+              Email
+            </label>
             <input
+              id="signup-email"
               type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -331,9 +388,12 @@ const SignUpPage = () => {
 
           {/* Password */}
           <div>
-            <label style={labelStyle}>Password</label>
+            <label htmlFor="signup-password" style={labelStyle}>
+              Password
+            </label>
             <div style={{ position: "relative" }}>
               <input
+                id="signup-password"
                 type={showPassword ? "text" : "password"}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -345,6 +405,7 @@ const SignUpPage = () => {
               />
               <button
                 type="button"
+                aria-label={showPassword ? "Hide password" : "Show password"}
                 onClick={() => setShowPassword((v) => !v)}
                 style={{
                   position: "absolute",
@@ -367,9 +428,12 @@ const SignUpPage = () => {
 
           {/* Confirm Password */}
           <div>
-            <label style={labelStyle}>Confirm Password</label>
+            <label htmlFor="signup-confirm-password" style={labelStyle}>
+              Confirm Password
+            </label>
             <div style={{ position: "relative" }}>
               <input
+                id="signup-confirm-password"
                 type={showConfirm ? "text" : "password"}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
@@ -381,6 +445,9 @@ const SignUpPage = () => {
               />
               <button
                 type="button"
+                aria-label={
+                  showConfirm ? "Hide confirm password" : "Show confirm password"
+                }
                 onClick={() => setShowConfirm((v) => !v)}
                 style={{
                   position: "absolute",
@@ -404,6 +471,7 @@ const SignUpPage = () => {
           {/* Error */}
           {error && (
             <div
+              role="alert"
               style={{
                 background: "rgba(42,99,232,0.08)",
                 border: `1px solid rgba(42,99,232,0.25)`,
@@ -423,7 +491,7 @@ const SignUpPage = () => {
           {/* Submit */}
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || !!oauthLoading}
             style={{
               marginTop: 4,
               background: loading ? "#2a2a28" : ACCENT,

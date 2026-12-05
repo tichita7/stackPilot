@@ -1,8 +1,40 @@
-import React, { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useNavigate, useLocation, Link } from "react-router-dom";
 import { signInWithPopup, signInWithEmailAndPassword } from "firebase/auth";
 import { auth, googleProvider, githubProvider } from "../firebase";
 import NavLogo from "../components/NavLogo";
+
+const AUTH_ERROR_MESSAGES = {
+  "auth/invalid-credential": "Invalid email or password. Please try again.",
+  "auth/wrong-password": "Invalid email or password. Please try again.",
+  "auth/user-not-found": "Invalid email or password. Please try again.",
+  "auth/invalid-email": "Please enter a valid email address.",
+  "auth/too-many-requests": "Too many failed attempts. Please try again later.",
+  "auth/user-disabled": "This account has been disabled.",
+  "auth/popup-closed-by-user": "Sign-in popup was closed before completing.",
+  "auth/cancelled-popup-request": "Sign-in request was cancelled. Please try again.",
+  "auth/popup-blocked": "Sign-in popup was blocked by your browser. Please allow popups and try again.",
+  "auth/account-exists-with-different-credential":
+    "An account already exists with this email using a different sign-in method.",
+  "auth/network-request-failed": "Network error. Please check your connection and try again.",
+};
+
+const getAuthErrorMessage = (err, fallback) => {
+  const code = err && typeof err === "object" ? err.code : null;
+  if (typeof code === "string" && AUTH_ERROR_MESSAGES[code]) {
+    return AUTH_ERROR_MESSAGES[code];
+  }
+  return fallback;
+};
+
+const getSafeRedirectTarget = (fromState) => {
+  if (!fromState || typeof fromState.pathname !== "string") return "/ai";
+  const pathname = fromState.pathname;
+  if (!pathname.startsWith("/") || pathname.startsWith("//")) return "/ai";
+  const search = typeof fromState.search === "string" ? fromState.search : "";
+  const hash = typeof fromState.hash === "string" ? fromState.hash : "";
+  return `${pathname}${search}${hash}`;
+};
 
 const BG = "#252523";
 const PANEL = "#1c1c1a";
@@ -93,35 +125,73 @@ const SignInPage = () => {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [oauthLoading, setOauthLoading] = useState("");
+  const isMountedRef = useRef(false);
+  const submittingRef = useRef(false);
   const navigate = useNavigate();
   const location = useLocation();
-  const from = location.state?.from?.pathname || "/ai";
+  const from = getSafeRedirectTarget(location.state?.from);
+
+  useLayoutEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      submittingRef.current = false;
+    };
+  }, []);
 
   const handleSignIn = async (e) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) {
+      setError("Please enter your email address.");
+      return;
+    }
+    if (!password) {
+      setError("Please enter your password.");
+      return;
+    }
+
+    submittingRef.current = true;
     setError("");
     setLoading(true);
     try {
-      await signInWithEmailAndPassword(auth, email, password);
+      await signInWithEmailAndPassword(auth, trimmedEmail, password);
+      if (!isMountedRef.current) return;
       navigate(from, { replace: true });
     } catch (err) {
-      setError(err.message || "Invalid credentials. Please try again.");
+      if (!isMountedRef.current) return;
+      setError(
+        getAuthErrorMessage(err, "Invalid credentials. Please try again."),
+      );
     } finally {
-      setLoading(false);
+      submittingRef.current = false;
+      if (isMountedRef.current) setLoading(false);
     }
   };
 
   const handleOAuth = async (provider) => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     const p = provider === "google" ? googleProvider : githubProvider;
     setOauthLoading(provider);
     setError("");
     try {
       await signInWithPopup(auth, p);
+      if (!isMountedRef.current) return;
       navigate(from, { replace: true });
     } catch (err) {
-      setError(err.message); // ← change this line temporarily
+      if (!isMountedRef.current) return;
+      setError(
+        getAuthErrorMessage(
+          err,
+          `Could not sign in with ${provider === "google" ? "Google" : "GitHub"}. Please try again.`,
+        ),
+      );
     } finally {
-      setOauthLoading("");
+      submittingRef.current = false;
+      if (isMountedRef.current) setOauthLoading("");
     }
   };
 
@@ -209,7 +279,7 @@ const SignInPage = () => {
         >
           <button
             onClick={() => handleOAuth("github")}
-            disabled={!!oauthLoading}
+            disabled={loading || !!oauthLoading}
             style={{
               ...oauthBtnStyle,
               opacity: oauthLoading === "github" ? 0.6 : 1,
@@ -230,7 +300,7 @@ const SignInPage = () => {
           </button>
           <button
             onClick={() => handleOAuth("google")}
-            disabled={!!oauthLoading}
+            disabled={loading || !!oauthLoading}
             style={{
               ...oauthBtnStyle,
               opacity: oauthLoading === "google" ? 0.6 : 1,
@@ -268,11 +338,15 @@ const SignInPage = () => {
 
         <form
           onSubmit={handleSignIn}
+          noValidate
           style={{ display: "flex", flexDirection: "column", gap: 14 }}
         >
           <div>
-            <label style={labelStyle}>Email</label>
+            <label htmlFor="signin-email" style={labelStyle}>
+              Email
+            </label>
             <input
+              id="signin-email"
               type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -292,10 +366,16 @@ const SignInPage = () => {
                 marginBottom: 6,
               }}
             >
-              <label style={{ ...labelStyle, marginBottom: 0 }}>Password</label>
+              <label
+                htmlFor="signin-password"
+                style={{ ...labelStyle, marginBottom: 0 }}
+              >
+                Password
+              </label>
             </div>
             <div style={{ position: "relative" }}>
               <input
+                id="signin-password"
                 type={showPassword ? "text" : "password"}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -307,6 +387,7 @@ const SignInPage = () => {
               />
               <button
                 type="button"
+                aria-label={showPassword ? "Hide password" : "Show password"}
                 onClick={() => setShowPassword((v) => !v)}
                 style={{
                   position: "absolute",
@@ -329,6 +410,7 @@ const SignInPage = () => {
 
           {error && (
             <div
+              role="alert"
               style={{
                 background: "rgba(42,99,232,0.08)",
                 border: `1px solid rgba(42,99,232,0.25)`,
@@ -347,7 +429,7 @@ const SignInPage = () => {
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || !!oauthLoading}
             style={{
               marginTop: 4,
               background: loading ? "#2a2a28" : ACCENT,

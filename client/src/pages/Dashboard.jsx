@@ -1,72 +1,340 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../firebase";
 import NavLogo from "../components/NavLogo";
 import CustomUserMenu from "../components/CustomUserMenu";
 
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "https://stackpilot-oom6.onrender.com";
+const ANALYTICS_REFRESH_INTERVAL_MS = 60_000;
+const TRANSIENT_RETRY_DELAY_MS = 250;
+
+const isTransientHttpStatus = (status) =>
+  status === 500 || status === 502 || status === 503 || status === 504;
+
+const waitWithAbort = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+class SafeToolError extends Error {}
+
+const getAuthUid = (user) =>
+  user && typeof user.uid === "string" && user.uid.trim().length > 0
+    ? user.uid
+    : null;
+
+const isPlainObject = (value) =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+const isOptionalString = (value) =>
+  value === undefined || value === null || typeof value === "string";
+
+const isValidAnalyticsPayload = (data) => {
+  if (!isPlainObject(data)) return false;
+  if (!Array.isArray(data.time_series_7d)) return false;
+  if (
+    !data.time_series_7d.every(
+      (item) =>
+        isPlainObject(item) &&
+        typeof item.day === "string" &&
+        typeof item.total === "number" &&
+        Number.isFinite(item.total) &&
+        item.total >= 0,
+    )
+  ) {
+    return false;
+  }
+
+  if (!Array.isArray(data.telemetry_stream)) return false;
+  if (
+    !data.telemetry_stream.every(
+      (item) =>
+        isPlainObject(item) &&
+        typeof item.tool === "string" &&
+        isOptionalString(item.input_summary),
+    )
+  ) {
+    return false;
+  }
+
+  if (!isPlainObject(data.metrics)) return false;
+  const { metrics } = data;
+  return (
+    typeof metrics.favorite_assistant === "string" &&
+    typeof metrics.workspace_momentum === "string" &&
+    isOptionalString(metrics.streak_count) &&
+    isOptionalString(metrics.avg_latency) &&
+    isOptionalString(metrics.optimization_yield)
+  );
+};
+
+const formatTelemetryTime = (createdAt) => {
+  if (!createdAt) return "";
+  const parsed = new Date(createdAt);
+  if (Number.isNaN(parsed.getTime())) return "—";
+  return parsed.toLocaleTimeString("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    timeZone: "Asia/Kolkata",
+  });
+};
+
 const Dashboard = () => {
   const navigate = useNavigate();
   const [user, setUser] = useState(null);
   const [analytics, setAnalytics] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
   const [slowLoad, setSlowLoad] = useState(false);
+
+  const isMountedRef = useRef(false);
+  const userRef = useRef(null);
+  const authUidRef = useRef(undefined);
+  const authSessionRef = useRef(1);
+  const activeControllerRef = useRef(null);
+
+  useLayoutEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (activeControllerRef.current) {
+        activeControllerRef.current.abort();
+        activeControllerRef.current = null;
+      }
+    };
+  }, []);
 
   // Effect 1: listen to Firebase auth state
   useEffect(() => {
+    let isActiveSubscription = true;
     document.title = "StackPilot - Dashboard";
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      if (!isActiveSubscription || !isMountedRef.current) return;
+      const nextUid = getAuthUid(firebaseUser);
+      userRef.current = nextUid ? firebaseUser : null;
+
+      if (authUidRef.current === undefined) {
+        authUidRef.current = nextUid;
+        setUser(firebaseUser);
+        setLoading(Boolean(nextUid));
+        return;
+      }
+
+      if (authUidRef.current !== nextUid) {
+        authUidRef.current = nextUid;
+        authSessionRef.current += 1;
+        if (activeControllerRef.current) {
+          activeControllerRef.current.abort();
+          activeControllerRef.current = null;
+        }
+        setAnalytics(null);
+        setError(null);
+        setSlowLoad(false);
+        setLoading(Boolean(nextUid));
+      }
       setUser(firebaseUser);
-      if (!firebaseUser) setLoading(false);
     });
-    return () => unsub();
+    return () => {
+      isActiveSubscription = false;
+      unsub();
+    };
   }, []);
 
-  // Effect 2: sync + fetch analytics
+  const userUid = getAuthUid(user);
+
+  // Effect 2: sync + fetch analytics (with 1 bounded transient retry and 60s auto-refresh)
   useEffect(() => {
-    if (!user) return;
+    if (!userUid) return undefined;
 
-    const slowTimer = setTimeout(() => setSlowLoad(true), 8000);
+    const activeUser = userRef.current;
+    const sessionId = authSessionRef.current;
+    let fetchInProgress = false;
+    let syncedThisSession = false;
 
-    const fetchData = async () => {
+    const runAnalyticsFetch = async ({ isBackgroundRefresh = false } = {}) => {
+      if (
+        fetchInProgress ||
+        !isMountedRef.current ||
+        authSessionRef.current !== sessionId ||
+        getAuthUid(auth.currentUser) !== userUid
+      ) {
+        return;
+      }
+
+      fetchInProgress = true;
+      const controller = new AbortController();
+      if (activeControllerRef.current) {
+        activeControllerRef.current.abort();
+      }
+      activeControllerRef.current = controller;
+
+      const isCurrent = () =>
+        !controller.signal.aborted &&
+        isMountedRef.current &&
+        authSessionRef.current === sessionId &&
+        getAuthUid(auth.currentUser) === userUid;
+
+      const slowTimer = !isBackgroundRefresh
+        ? setTimeout(() => {
+            if (isCurrent()) setSlowLoad(true);
+          }, 8000)
+        : null;
+
       try {
-        const idToken = await auth.currentUser.getIdToken();
+        if (!isCurrent()) return;
+        const currentUser = auth.currentUser;
+        if (!currentUser || typeof currentUser.getIdToken !== "function") {
+          throw new SafeToolError(
+            "Authentication required. Please sign in to load analytics.",
+          );
+        }
 
-        // ✅ Fire sync in background — don't await it, don't let it block
-        fetch("https://stackpilot-oom6.onrender.com/api/sync-user", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            id_token: idToken,
-            email: user.email || "",
-            name: user.displayName || "",
-          }),
-        }).catch(() => {}); // intentionally silent
+        const idToken = await currentUser.getIdToken();
+        if (!isCurrent()) return;
 
-        // ✅ Fetch analytics immediately, parallel to sync
-        const res = await fetch(
-          `https://stackpilot-oom6.onrender.com/api/dashboard-analytics/${user.uid}`,
-          {
-            headers: {
-              Authorization: `Bearer ${idToken}`,
-            },
-          },
-        );
-        if (!res.ok) throw new Error(`${res.status}`);
-        const data = await res.json();
+        if (typeof idToken !== "string" || !idToken.trim()) {
+          throw new SafeToolError(
+            "Authentication token unavailable. Please sign in again.",
+          );
+        }
+
+        // Fire sync in background once per session mount — don't block analytics
+        if (!isBackgroundRefresh && !syncedThisSession) {
+          syncedThisSession = true;
+          fetch(`${API_BASE_URL}/api/sync-user`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              id_token: idToken,
+              email: activeUser?.email || "",
+              name: activeUser?.displayName || "",
+            }),
+            signal: controller.signal,
+          }).catch(() => {}); // intentionally silent
+        }
+
+        // Fetch analytics with at most 1 bounded retry on transient network/5xx errors
+        let res = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            res = await fetch(
+              `${API_BASE_URL}/api/dashboard-analytics/${encodeURIComponent(userUid)}`,
+              {
+                headers: {
+                  Authorization: `Bearer ${idToken}`,
+                },
+                signal: controller.signal,
+              },
+            );
+          } catch (fetchErr) {
+            if (fetchErr?.name === "AbortError" || !isCurrent()) return;
+            if (attempt === 0) {
+              await waitWithAbort(TRANSIENT_RETRY_DELAY_MS, controller.signal);
+              if (!isCurrent()) return;
+              continue;
+            }
+            throw fetchErr;
+          }
+
+          if (!isCurrent()) return;
+
+          if (!res.ok && isTransientHttpStatus(res.status) && attempt === 0) {
+            await waitWithAbort(TRANSIENT_RETRY_DELAY_MS, controller.signal);
+            if (!isCurrent()) return;
+            continue;
+          }
+          break;
+        }
+
+        if (!res || !isCurrent()) return;
+
+        if (!res.ok) {
+          if (res.status === 401) {
+            throw new SafeToolError(
+              "Authentication session expired or invalid. Please sign in again.",
+            );
+          }
+          if (res.status === 403) {
+            throw new SafeToolError("Access denied for dashboard analytics.");
+          }
+          throw new SafeToolError(
+            "Unable to load dashboard analytics right now.",
+          );
+        }
+
+        let payload;
+        try {
+          payload = await res.json();
+        } catch {
+          throw new SafeToolError(
+            "Unable to load analytics data. Received an invalid server response.",
+          );
+        }
+
+        if (!isCurrent()) return;
+
+        if (!isValidAnalyticsPayload(payload)) {
+          throw new SafeToolError(
+            "Unable to load analytics data. Received an invalid server response.",
+          );
+        }
+
         clearTimeout(slowTimer);
-        if (data && data.metrics) setAnalytics(data);
+        setAnalytics(payload);
+        setError(null);
+        setSlowLoad(false);
         setLoading(false);
       } catch (err) {
         clearTimeout(slowTimer);
-        console.error(err);
-        setLoading(false);
+        if (err?.name === "AbortError" || !isCurrent()) return;
+        const message =
+          err instanceof SafeToolError
+            ? err.message
+            : "Unable to load dashboard analytics right now.";
+        if (!isBackgroundRefresh) {
+          setAnalytics(null);
+          setError(message);
+          setLoading(false);
+        } else if (err instanceof SafeToolError) {
+          setError(message);
+        }
+      } finally {
+        clearTimeout(slowTimer);
+        fetchInProgress = false;
+        if (activeControllerRef.current === controller) {
+          activeControllerRef.current = null;
+        }
       }
     };
 
-    fetchData();
-    return () => clearTimeout(slowTimer);
-  }, [user]);
+    runAnalyticsFetch({ isBackgroundRefresh: false });
+    const refreshInterval = setInterval(() => {
+      runAnalyticsFetch({ isBackgroundRefresh: true });
+    }, ANALYTICS_REFRESH_INTERVAL_MS);
+
+    return () => {
+      clearInterval(refreshInterval);
+      if (activeControllerRef.current) {
+        activeControllerRef.current.abort();
+        activeControllerRef.current = null;
+      }
+    };
+  }, [userUid]);
 
   const F = { fontFamily: "'DM Mono', monospace" };
   const BG = "#252523";
@@ -74,7 +342,6 @@ const Dashboard = () => {
   const INK = "#efefdc";
   const INK2 = "#c4ccc9";
   const BORDER = "#2a2a28";
-  const ACCENT = "#0b880d";
   const TECH_BLUE = "#395aa6";
 
   // ✅ Only block on loading — not on empty analytics
@@ -129,6 +396,8 @@ const Dashboard = () => {
       favorite_assistant: "None (0 runs)",
       workspace_momentum: "+0% growth vs last cycle",
       streak_count: "0 Days Active",
+      avg_latency: "—",
+      optimization_yield: "—",
     },
   };
 
@@ -268,6 +537,24 @@ const Dashboard = () => {
             ● SYSTEM NOMINAL
           </div>
         </div>
+
+        {error && (
+          <div
+            role="alert"
+            style={{
+              ...F,
+              background: "rgba(239,68,68,0.08)",
+              border: "1px solid rgba(239,68,68,0.28)",
+              borderRadius: 8,
+              padding: "10px 14px",
+              color: "#fca5a5",
+              fontSize: 12,
+              marginBottom: 20,
+            }}
+          >
+            {error}
+          </div>
+        )}
 
         <div
           style={{
@@ -413,7 +700,7 @@ const Dashboard = () => {
                       marginTop: 2,
                     }}
                   >
-                    840ms
+                    {data.metrics.avg_latency || "—"}
                   </div>
                 </div>
                 <div>
@@ -425,7 +712,7 @@ const Dashboard = () => {
                       textTransform: "uppercase",
                     }}
                   >
-                    Optimization Yield
+                    Tool Success Rate
                   </div>
                   <div
                     style={{
@@ -435,7 +722,7 @@ const Dashboard = () => {
                       marginTop: 2,
                     }}
                   >
-                    94.6%
+                    {data.metrics.optimization_yield || "—"}
                   </div>
                 </div>
               </div>
@@ -518,10 +805,12 @@ const Dashboard = () => {
                   letterSpacing: "-1px",
                 }}
               >
-                {data.metrics.workspace_momentum.split(" ")[0]}
+                {data.metrics.workspace_momentum === "New activity"
+                  ? "New activity"
+                  : data.metrics.workspace_momentum.split(" ")[0]}
               </div>
               <div style={{ fontSize: 12, color: INK, marginTop: 2 }}>
-                Efficiency increase across nodes vs previous cycle.
+                Tool runs in the past 7 days vs previous 7-day cycle.
               </div>
             </div>
 
@@ -593,15 +882,7 @@ const Dashboard = () => {
                           {log.tool.replace("-", " ")}
                         </span>
                         <span style={{ ...F, fontSize: 9, color: INK2 }}>
-                          {new Date(log.created_at).toLocaleTimeString(
-                            "en-IN",
-                            {
-                              hour: "2-digit",
-                              minute: "2-digit",
-                              second: "2-digit",
-                              timeZone: "Asia/Kolkata",
-                            },
-                          )}
+                          {formatTelemetryTime(log.created_at)}
                         </span>
                       </div>
                       <div

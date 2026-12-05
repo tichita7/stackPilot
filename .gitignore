@@ -30,4 +30,19 @@ build
 .next
 .vercel
 coverage
+coverage/
+client/coverage/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
 package-lock.json
+!/client/package-lock.json
+
+# Python
+server/venv/
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
