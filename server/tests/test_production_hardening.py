@@ -483,3 +483,159 @@ class TestConcurrencyRateLimitPoolAndSecurity:
             client_obj = main.firebase_auth._get_client(MagicMock())
             client_obj._token_verifier.request.session.mount("https://", main._IPv4SourceAddressAdapter())
         assert isinstance(mock_session.mount.call_args.args[1], main._IPv4SourceAddressAdapter)
+
+
+class TestStructuredAIReliability:
+    """Tests strict json_schema enforcement, controlled 1-shot AI regeneration, and non-retryable upstream errors."""
+
+    @staticmethod
+    def _mock_choice_response(content: str, finish_reason: str = "stop", ctok: int = 120, rtok: int = 20):
+        return MagicMock(
+            choices=[MagicMock(finish_reason=finish_reason, message=MagicMock(content=content))],
+            usage=MagicMock(
+                completion_tokens=ctok,
+                completion_tokens_details=MagicMock(reasoning_tokens=rtok),
+            ),
+        )
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.verify_firebase_token", return_value="uid_schema")
+    def test_code_explain_sends_strict_json_schema_and_recovers_after_one_regeneration(
+        self, mock_verify, mock_llm, mock_log
+    ):
+        truncated_partial = self._mock_choice_response('{"summary":"incomplete', finish_reason="length", ctok=2048, rtok=1900)
+        valid_explain = self._mock_choice_response(json.dumps({
+            "summary": "Adds two integers cleanly.",
+            "breakdown": ["Takes parameters a and b", "Returns a + b"],
+            "complexity": {"time": "O(1)", "space": "O(1)"},
+            "improvements": ["Add overflow bounds check if needed."],
+        }))
+        mock_llm.side_effect = [truncated_partial, valid_explain]
+
+        res = make_post(
+            "/api/code-explain",
+            json_data={"id_token": "tok", "language": "C++", "code": "int sum(int a, int b) { return a + b; }"},
+        )
+
+        assert res.status_code == 200
+        assert res.json()["summary"] == "Adds two integers cleanly."
+        assert mock_llm.call_count == 2
+        first_kwargs = mock_llm.call_args_list[0].kwargs
+        assert first_kwargs["response_format"]["type"] == "json_schema"
+        assert first_kwargs["response_format"]["json_schema"]["strict"] is True
+        assert first_kwargs["reasoning_effort"] == main.GROQ_REASONING_EFFORT
+        assert first_kwargs["max_completion_tokens"] == main.GROQ_MAX_COMPLETION_TOKENS
+        assert first_kwargs["temperature"] == main.GROQ_TEMPERATURE
+        mock_log.assert_called_once()
+        assert mock_log.call_args.kwargs["success"] is True
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.verify_firebase_token", return_value="uid_dbg_retry")
+    def test_debug_regenerates_after_json_validate_failed_and_caps_at_one_retry(
+        self, mock_verify, mock_llm, mock_log
+    ):
+        fake_req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        fake_resp = httpx.Response(400, request=fake_req)
+        json_val_err = main.groq.BadRequestError(
+            "schema failed",
+            response=fake_resp,
+            body={"error": {"code": "json_validate_failed", "message": "missing fixedCode"}},
+        )
+        valid_debug = self._mock_choice_response(json.dumps({
+            "confidence": 92,
+            "rootCause": "u is None",
+            "technicalExplanation": ["None cannot be subscripted."],
+            "fixedCode": "return u['name'] if u else None",
+            "prevention": ["Guard against None inputs."],
+        }))
+        mock_llm.side_effect = [json_val_err, valid_debug]
+
+        res = make_post(
+            "/api/debug-assistant",
+            json_data={"id_token": "tok", "language": "Python", "error": "TypeError", "code": "u['name']"},
+        )
+        assert res.status_code == 200
+        assert mock_llm.call_count == 2
+        mock_log.assert_called_once()
+        assert mock_log.call_args.kwargs["success"] is True
+
+        # Persistent malformed outputs stop after 2 attempts with 502 and 1 failed session log
+        mock_llm.reset_mock()
+        mock_log.reset_mock()
+        missing_fields = self._mock_choice_response(json.dumps({
+            "confidence": 80,
+            "rootCause": "Missing fields",
+            "technicalExplanation": ["Point"],
+        }))
+        mock_llm.side_effect = [missing_fields, missing_fields]
+        res_fail = make_post(
+            "/api/debug-assistant",
+            json_data={"id_token": "tok", "language": "Python", "error": "TypeError", "code": "u['name']"},
+        )
+        assert res_fail.status_code == 502
+        assert mock_llm.call_count == 2
+        mock_log.assert_called_once()
+        assert mock_log.call_args.kwargs["success"] is False
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.verify_firebase_token", return_value="uid_no_blind_retry")
+    def test_upstream_rate_limit_and_non_schema_errors_are_not_retried(
+        self, mock_verify, mock_llm, mock_log
+    ):
+        fake_req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        rate_resp = httpx.Response(429, request=fake_req)
+        mock_llm.side_effect = main.groq.RateLimitError("rate limit", response=rate_resp, body=None)
+
+        res_rl = make_post(
+            "/api/code-explain",
+            json_data={"id_token": "tok", "code": "x = 1"},
+        )
+        assert res_rl.status_code == 429
+        assert res_rl.json()["detail"] == "Rate limit exceeded. Please wait a moment and try again."
+        assert mock_llm.call_count == 1
+        mock_log.assert_called_once()
+        assert mock_log.call_args.kwargs["success"] is False
+
+        mock_llm.reset_mock()
+        mock_log.reset_mock()
+        bad_req_resp = httpx.Response(400, request=fake_req)
+        mock_llm.side_effect = main.groq.BadRequestError(
+            "context length exceeded",
+            response=bad_req_resp,
+            body={"error": {"code": "context_length_exceeded"}},
+        )
+        res_bad = make_post(
+            "/api/code-explain",
+            json_data={"id_token": "tok", "code": "x = 1"},
+        )
+        assert res_bad.status_code == 500
+        assert mock_llm.call_count == 1
+        mock_log.assert_called_once()
+        assert mock_log.call_args.kwargs["success"] is False
+
+    @patch("main.log_session")
+    @patch("main.client.chat.completions.create")
+    @patch("main.verify_firebase_token", return_value="uid_deadline")
+    def test_regeneration_skipped_when_deadline_already_exhausted(
+        self, mock_verify, mock_llm, mock_log
+    ):
+        bad_choice = self._mock_choice_response("not valid json")
+        clock = {"now": 100.0}
+
+        def _advance_on_call(*args, **kwargs):
+            clock["now"] += main.GROQ_TIMEOUT_SECONDS - 0.1
+            return bad_choice
+
+        mock_llm.side_effect = _advance_on_call
+        with patch("main.time.monotonic", side_effect=lambda: clock["now"]):
+            res = make_post(
+                "/api/code-explain",
+                json_data={"id_token": "tok", "code": "x = 1"},
+            )
+        assert res.status_code == 502
+        assert mock_llm.call_count == 1
+        mock_log.assert_called_once()
+        assert mock_log.call_args.kwargs["success"] is False

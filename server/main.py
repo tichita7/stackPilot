@@ -5,6 +5,7 @@ from pydantic import BaseModel
 from typing import Optional
 from collections import deque
 from contextlib import contextmanager
+import groq
 from groq import Groq
 from dotenv import load_dotenv
 from pypdf import PdfReader, errors as pypdf_errors
@@ -84,6 +85,11 @@ MAX_SYNC_FIELD_CHARS = _env_int("MAX_SYNC_FIELD_CHARS", 255)
 GROQ_TIMEOUT_SECONDS = _env_float("GROQ_TIMEOUT_SECONDS", 30.0)
 GROQ_CONNECT_TIMEOUT_SECONDS = _env_float("GROQ_CONNECT_TIMEOUT_SECONDS", 5.0)
 GROQ_MAX_RETRIES = _env_int("GROQ_MAX_RETRIES", 0, minimum=0)
+GROQ_MODEL = "openai/gpt-oss-20b"
+GROQ_TEMPERATURE = 0.1
+GROQ_REASONING_EFFORT = "low"
+GROQ_MAX_COMPLETION_TOKENS = _env_int("GROQ_MAX_COMPLETION_TOKENS", 2048)
+GROQ_STRUCTURED_MAX_ATTEMPTS = 2
 FIREBASE_HTTP_TIMEOUT_SECONDS = _env_float("FIREBASE_HTTP_TIMEOUT_SECONDS", 10.0)
 DB_CONNECT_TIMEOUT_SECONDS = _env_int("DB_CONNECT_TIMEOUT_SECONDS", 5)
 DB_POOL_LIVENESS_ATTEMPTS = _env_int("DB_POOL_LIVENESS_ATTEMPTS", 3)
@@ -1031,6 +1037,244 @@ def validate_explain_response(data) -> bool:
     return True
 
 
+# ── Structured Output Schemas & Controlled AI Invocation ─
+DEBUG_RESPONSE_SCHEMA = {
+    "name": "debug_assistant_response",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "confidence": {"type": "integer"},
+            "rootCause": {"type": "string"},
+            "technicalExplanation": {"type": "array", "items": {"type": "string"}},
+            "fixedCode": {"type": "string"},
+            "prevention": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["confidence", "rootCause", "technicalExplanation", "fixedCode", "prevention"],
+        "additionalProperties": False,
+    },
+}
+
+EXPLAIN_RESPONSE_SCHEMA = {
+    "name": "code_explain_response",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string"},
+            "breakdown": {"type": "array", "items": {"type": "string"}},
+            "complexity": {
+                "type": "object",
+                "properties": {
+                    "time": {"type": "string"},
+                    "space": {"type": "string"},
+                },
+                "required": ["time", "space"],
+                "additionalProperties": False,
+            },
+            "improvements": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["summary", "breakdown", "complexity", "improvements"],
+        "additionalProperties": False,
+    },
+}
+
+RESUME_RESPONSE_SCHEMA = {
+    "name": "resume_review_response",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "score": {"type": "integer"},
+            "strengths": {"type": "array", "items": {"type": "string"}},
+            "improvements": {"type": "array", "items": {"type": "string"}},
+            "keywords": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["score", "strengths", "improvements", "keywords"],
+        "additionalProperties": False,
+    },
+}
+
+REPO_COPILOT_RESPONSE_SCHEMA = {
+    "name": "repository_copilot_response",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "overview": {"type": "string"},
+            "tech_stack": {"type": "array", "items": {"type": "string"}},
+            "important_files": {"type": "array", "items": {"type": "string"}},
+            "quick_start": {"type": "array", "items": {"type": "string"}},
+            "developer_insights": {
+                "type": "object",
+                "properties": {
+                    "architecture": {"type": "string"},
+                    "routing": {"type": "string"},
+                    "state_management": {"type": "string"},
+                },
+                "required": ["architecture", "routing", "state_management"],
+                "additionalProperties": False,
+            },
+            "change_plan": {
+                "type": "object",
+                "properties": {
+                    "files_to_modify": {"type": "array", "items": {"type": "string"}},
+                    "steps": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["files_to_modify", "steps"],
+                "additionalProperties": False,
+            },
+        },
+        "required": [
+            "overview",
+            "tech_stack",
+            "important_files",
+            "quick_start",
+            "developer_insights",
+            "change_plan",
+        ],
+        "additionalProperties": False,
+    },
+}
+
+
+def _safe_choice_diagnostics(first_choice, response) -> tuple[str, Optional[int], Optional[int]]:
+    """Extracts non-sensitive completion diagnostics (finish_reason, token counts) cleanly."""
+    raw_fr = getattr(first_choice, "finish_reason", None)
+    finish_reason = raw_fr if isinstance(raw_fr, str) else "unknown"
+    usage = getattr(response, "usage", None)
+    raw_ctok = getattr(usage, "completion_tokens", None) if usage is not None else None
+    ctok = raw_ctok if isinstance(raw_ctok, int) and not isinstance(raw_ctok, bool) else None
+    details = getattr(usage, "completion_tokens_details", None) if usage is not None else None
+    raw_rtok = getattr(details, "reasoning_tokens", None) if details is not None else None
+    rtok = raw_rtok if isinstance(raw_rtok, int) and not isinstance(raw_rtok, bool) else None
+    return finish_reason, ctok, rtok
+
+
+def _invoke_structured_ai(
+    tool_name: str,
+    system_message: dict,
+    user_content: str,
+    response_schema: dict,
+    validator,
+    upstream_error_detail: str,
+    invalid_output_detail: str,
+    post_normalize=None,
+) -> dict:
+    """
+    Executes Groq structured completion with strict JSON schema enforcement and
+    at most one bounded regeneration attempt for malformed/incomplete AI output.
+    """
+    deadline = time.monotonic() + GROQ_TIMEOUT_SECONDS
+    base_messages = [system_message, {"role": "user", "content": user_content}]
+
+    for attempt in range(GROQ_STRUCTURED_MAX_ATTEMPTS):
+        if attempt == 0:
+            messages = base_messages
+            call_timeout = GROQ_TIMEOUT_SECONDS
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                break
+            call_timeout = min(GROQ_TIMEOUT_SECONDS, max(1.0, remaining))
+            messages = base_messages + [
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous response was incomplete or invalid JSON. "
+                        "Return ONLY a single complete JSON object containing every required key with exact expected types."
+                    ),
+                }
+            ]
+
+        try:
+            response = client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                response_format={"type": "json_schema", "json_schema": response_schema},
+                temperature=GROQ_TEMPERATURE,
+                max_completion_tokens=GROQ_MAX_COMPLETION_TOKENS,
+                reasoning_effort=GROQ_REASONING_EFFORT,
+                timeout=call_timeout,
+            )
+        except HTTPException:
+            raise
+        except groq.RateLimitError:
+            print(f"{tool_name} Groq RateLimitError")
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded. Please wait a moment and try again.",
+            )
+        except groq.BadRequestError as bad_req:
+            err_body = getattr(bad_req, "body", None)
+            err_info = err_body.get("error") if isinstance(err_body, dict) else None
+            err_code = err_info.get("code") if isinstance(err_info, dict) else ""
+            if err_code == "json_validate_failed":
+                print(f"{tool_name} AI output failed schema enforcement (attempt {attempt + 1}): json_validate_failed")
+                continue
+            print(f"{tool_name} Groq Upstream Error:", type(bad_req).__name__)
+            raise HTTPException(status_code=500, detail=upstream_error_detail)
+        except Exception as upstream_err:
+            print(f"{tool_name} Groq Upstream Error:", type(upstream_err).__name__)
+            raise HTTPException(status_code=500, detail=upstream_error_detail)
+
+        choices = getattr(response, "choices", None)
+        if not choices or not isinstance(choices, list) or len(choices) == 0:
+            print(f"{tool_name} AI output invalid (attempt {attempt + 1}): empty_choices")
+            continue
+
+        first_choice = choices[0]
+        finish_reason, ctok, rtok = _safe_choice_diagnostics(first_choice, response)
+        message = getattr(first_choice, "message", None)
+        if not message:
+            print(f"{tool_name} AI output invalid (attempt {attempt + 1}): missing_message finish={finish_reason}")
+            continue
+
+        raw_content = getattr(message, "content", None)
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            print(
+                f"{tool_name} AI output invalid (attempt {attempt + 1}): empty_content "
+                f"finish={finish_reason} ctok={ctok} rtok={rtok}"
+            )
+            continue
+
+        content = raw_content.strip()
+        if content.startswith("```"):
+            fence_match = re.match(r"^```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\s*```$", content, re.DOTALL)
+            if fence_match:
+                content = fence_match.group(1).strip()
+
+        try:
+            content_data = json.loads(content)
+        except json.JSONDecodeError:
+            print(
+                f"{tool_name} AI output invalid (attempt {attempt + 1}): json_decode_error "
+                f"finish={finish_reason} ctok={ctok} rtok={rtok} len={len(raw_content)}"
+            )
+            continue
+
+        if post_normalize is not None:
+            content_data = post_normalize(content_data)
+            if content_data is None:
+                print(
+                    f"{tool_name} AI output invalid (attempt {attempt + 1}): normalization_rejected "
+                    f"finish={finish_reason} ctok={ctok} rtok={rtok}"
+                )
+                continue
+
+        if not validator(content_data):
+            key_info = list(content_data.keys()) if isinstance(content_data, dict) else type(content_data).__name__
+            print(
+                f"{tool_name} AI output invalid (attempt {attempt + 1}): schema_validation_failed "
+                f"finish={finish_reason} ctok={ctok} rtok={rtok} keys={key_info}"
+            )
+            continue
+
+        return content_data
+
+    raise HTTPException(status_code=502, detail=invalid_output_detail)
+
+
 # ── Debug ────────────────────────────────────────────────
 @app.post("/api/debug-assistant")
 def debug(req: DebugRequest):
@@ -1054,71 +1298,32 @@ def debug(req: DebugRequest):
     try:
         system_message = {
             "role": "system",
-            "content": """You are an elite debugging engine. Return ONLY valid JSON:
+            "content": """You are an elite debugging engine. Return ONLY a valid JSON object matching this exact schema (no extra keys):
 {
   "confidence": 94,
-  "rootCause": "...",
+  "rootCause": "Clear explanation of the root cause",
   "technicalExplanation": ["Point 1", "Point 2"],
-  "fixedCode": "",
+  "fixedCode": "Corrected code string, or empty string \"\" if no code change applies",
   "prevention": ["Tip 1", "Tip 2"]
 }
-Rules: Return ONLY JSON. confidence = 0-100. fixedCode = compilable code only. No markdown fences."""
+Rules:
+- Return ONLY JSON matching all 5 required keys: confidence, rootCause, technicalExplanation, fixedCode, prevention.
+- confidence must be an integer from 0 to 100.
+- rootCause must be a non-empty string.
+- technicalExplanation and prevention must be arrays of concise strings.
+- fixedCode must always be a string (use "" if no snippet applies).
+- No markdown fences."""
         }
         user_content = f"Language: {req.language}\nError:\n{req.error}\nCode:\n{req.code}"
         with _ai_concurrency_slot():
-            try:
-                response = client.chat.completions.create(
-                    model="openai/gpt-oss-20b",
-                    messages=[system_message, {"role": "user", "content": user_content}],
-                    timeout=GROQ_TIMEOUT_SECONDS,
-                )
-            except HTTPException:
-                raise
-            except Exception as upstream_err:
-                print("Debug Assistant Groq Upstream Error:", type(upstream_err).__name__)
-                raise HTTPException(
-                    status_code=500,
-                    detail="Debug analysis service temporarily unavailable."
-                )
-
-        choices = getattr(response, "choices", None)
-        if not choices or not isinstance(choices, list) or len(choices) == 0:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid debug analysis. Please try again."
-            )
-        first_choice = choices[0]
-        message = getattr(first_choice, "message", None)
-        if not message:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid debug analysis. Please try again."
-            )
-        raw_content = getattr(message, "content", None)
-        if not isinstance(raw_content, str) or not raw_content.strip():
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid debug analysis. Please try again."
-            )
-        content = raw_content.strip()
-
-        if content.startswith("```"):
-            fence_match = re.match(r"^```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\s*```$", content, re.DOTALL)
-            if fence_match:
-                content = fence_match.group(1).strip()
-
-        try:
-            content_data = json.loads(content)
-        except json.JSONDecodeError:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid debug analysis. Please try again."
-            )
-
-        if not validate_debug_response(content_data):
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid debug analysis. Please try again."
+            content_data = _invoke_structured_ai(
+                tool_name="Debug Assistant",
+                system_message=system_message,
+                user_content=user_content,
+                response_schema=DEBUG_RESPONSE_SCHEMA,
+                validator=validate_debug_response,
+                upstream_error_detail="Debug analysis service temporarily unavailable.",
+                invalid_output_detail="Unable to generate a valid debug analysis. Please try again.",
             )
 
         outcome_success = True
@@ -1164,7 +1369,7 @@ def explain(req: CodeRequest):
 
 First, analyze the provided code for correctness before explaining it.
 
-Return ONLY valid JSON with exactly this structure:
+Return ONLY a valid JSON object matching this exact schema (no extra keys):
 {
   "summary": "Short explanation of what the code does or, if invalid, what it appears intended to do",
   "breakdown": ["Step 1", "Step 2"],
@@ -1176,7 +1381,9 @@ Return ONLY valid JSON with exactly this structure:
 }
 
 Rules:
-- Return ONLY JSON. No markdown. No code fences.
+- Return ONLY JSON containing all 4 required keys: summary, breakdown, complexity, improvements. No markdown fences.
+- summary must be a non-empty string; breakdown and improvements must be arrays of concise strings.
+- complexity must be an object with string keys "time" and "space".
 - First determine whether the code appears syntactically valid and complete.
 - If there is a syntax or compilation error, clearly mention it in the summary.
 - Identify obvious syntax errors, missing imports/includes, undefined variables or functions, and incomplete code.
@@ -1187,65 +1394,20 @@ Rules:
 - Distinguish between definite errors visible in the code and potential runtime issues.
 - Do NOT claim that you compiled or executed the code unless an actual execution environment was used.
 - The breakdown should explain the code in logical steps. If the code is invalid, include the relevant error in the breakdown.
-- Provide accurate time and space complexity when it can be determined. If it cannot be determined because the code is incomplete or invalid, say so instead of guessing.
+- Provide accurate time and space complexity when it can be determined. If it cannot be determined because the code is incomplete or invalid, say so as a string instead of guessing.
 - Improvements should contain useful corrections or suggestions relevant to the provided code.
 """
         }
         user_content = f"Language: {req.language}\nCode:\n{req.code}"
         with _ai_concurrency_slot():
-            try:
-                response = client.chat.completions.create(
-                    model="openai/gpt-oss-20b",
-                    messages=[system_message, {"role": "user", "content": user_content}],
-                    timeout=GROQ_TIMEOUT_SECONDS,
-                )
-            except HTTPException:
-                raise
-            except Exception as upstream_err:
-                print("Code Explain Groq Upstream Error:", type(upstream_err).__name__)
-                raise HTTPException(
-                    status_code=500,
-                    detail="Code explanation service temporarily unavailable."
-                )
-
-        choices = getattr(response, "choices", None)
-        if not choices or not isinstance(choices, list) or len(choices) == 0:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid code explanation. Please try again."
-            )
-        first_choice = choices[0]
-        message = getattr(first_choice, "message", None)
-        if not message:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid code explanation. Please try again."
-            )
-        raw_content = getattr(message, "content", None)
-        if not isinstance(raw_content, str) or not raw_content.strip():
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid code explanation. Please try again."
-            )
-        content = raw_content.strip()
-
-        if content.startswith("```"):
-            fence_match = re.match(r"^```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\s*```$", content, re.DOTALL)
-            if fence_match:
-                content = fence_match.group(1).strip()
-
-        try:
-            content_data = json.loads(content)
-        except json.JSONDecodeError:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid code explanation. Please try again."
-            )
-
-        if not validate_explain_response(content_data):
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid code explanation. Please try again."
+            content_data = _invoke_structured_ai(
+                tool_name="Code Explain",
+                system_message=system_message,
+                user_content=user_content,
+                response_schema=EXPLAIN_RESPONSE_SCHEMA,
+                validator=validate_explain_response,
+                upstream_error_detail="Code explanation service temporarily unavailable.",
+                invalid_output_detail="Unable to generate a valid code explanation. Please try again.",
             )
 
         outcome_success = True
@@ -1382,70 +1544,28 @@ def review_resume(id_token: str = Form(""), file: UploadFile = File(...)):
 
             system_message = {
                 "role": "system",
-                "content": """You are an expert ATS Resume Reviewer. Return ONLY valid JSON:
+                "content": """You are an expert ATS Resume Reviewer. Return ONLY a valid JSON object matching this exact schema (no extra keys):
 {
   "score": 85,
-  "strengths": ["..."],
-  "improvements": ["..."],
-  "keywords": ["..."]
+  "strengths": ["Strength 1"],
+  "improvements": ["Improvement 1"],
+  "keywords": ["Keyword 1"]
 }
-Rules: Return ONLY JSON. No markdown. Score 0-100."""
+Rules:
+- Return ONLY JSON matching all 4 required keys: score, strengths, improvements, keywords.
+- score must be an integer from 0 to 100.
+- strengths, improvements, and keywords must be arrays of concise strings.
+- No markdown fences."""
             }
 
-            try:
-                response = client.chat.completions.create(
-                    model="openai/gpt-oss-20b",
-                    messages=[system_message, {"role": "user", "content": resume_text}],
-                    timeout=GROQ_TIMEOUT_SECONDS,
-                )
-            except HTTPException:
-                raise
-            except Exception as upstream_err:
-                print("Resume Review Groq Upstream Error:", type(upstream_err).__name__)
-                raise HTTPException(
-                    status_code=500,
-                    detail="Resume analysis service temporarily unavailable."
-                )
-
-        choices = getattr(response, "choices", None)
-        if not choices or not isinstance(choices, list) or len(choices) == 0:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid resume analysis. Please try again."
-            )
-        first_choice = choices[0]
-        message = getattr(first_choice, "message", None)
-        if not message:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid resume analysis. Please try again."
-            )
-        raw_content = getattr(message, "content", None)
-        if not isinstance(raw_content, str) or not raw_content.strip():
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid resume analysis. Please try again."
-            )
-        content = raw_content.strip()
-
-        # Safely normalize enclosing Markdown fences without stripping backticks from JSON values
-        if content.startswith("```"):
-            fence_match = re.match(r"^```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\s*```$", content, re.DOTALL)
-            if fence_match:
-                content = fence_match.group(1).strip()
-
-        try:
-            content_data = json.loads(content)
-        except json.JSONDecodeError:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid resume analysis. Please try again."
-            )
-
-        if not validate_resume_analysis(content_data):
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid resume analysis. Please try again."
+            content_data = _invoke_structured_ai(
+                tool_name="Resume Review",
+                system_message=system_message,
+                user_content=resume_text,
+                response_schema=RESUME_RESPONSE_SCHEMA,
+                validator=validate_resume_analysis,
+                upstream_error_detail="Resume analysis service temporarily unavailable.",
+                invalid_output_detail="Unable to generate a valid resume analysis. Please try again.",
             )
 
         outcome_success = True
@@ -1692,192 +1812,117 @@ CRITICAL RULES:
             repository_context_str = ctx.to_prompt_context()
             user_content = f"User Goal: {req.goal if req.goal else 'Provide a general architectural overview and map key components.'}\n\n{repository_context_str}"
 
-            try:
-                response = client.chat.completions.create(
-                    model="openai/gpt-oss-20b",
-                    messages=[system_message, {"role": "user", "content": user_content}],
-                    temperature=0.1,
-                    response_format={"type": "json_object"},
-                    timeout=GROQ_TIMEOUT_SECONDS,
-                )
-            except HTTPException:
-                raise
-            except Exception as upstream_err:
-                print("Repository Copilot Groq Upstream Error:", type(upstream_err).__name__)
-                raise HTTPException(
-                    status_code=500,
-                    detail="Repository analysis service temporarily unavailable."
-                )
+            def _normalize_repo_output(raw_data):
+                if not isinstance(raw_data, dict) or not raw_data:
+                    return None
+                raw_overview = raw_data.get("overview")
+                if not isinstance(raw_overview, str) or not raw_overview.strip():
+                    return None
+                raw_data["overview"] = raw_overview.strip()
 
-        choices = getattr(response, "choices", None)
-        if not choices:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid repository analysis. Please try again."
-            )
-        message = getattr(choices[0], "message", None)
-        raw_content = getattr(message, "content", None)
-        if not isinstance(raw_content, str) or not raw_content.strip():
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid repository analysis. Please try again."
-            )
-        content = raw_content.strip()
-
-        # Safely normalize enclosing Markdown fences without stripping backticks from JSON values
-        if content.startswith("```"):
-            fence_match = re.match(r"^```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\s*```$", content, re.DOTALL)
-            if fence_match:
-                content = fence_match.group(1).strip()
-
-        try:
-            content_data = json.loads(content)
-        except json.JSONDecodeError:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid repository analysis. Please try again."
-            )
-
-        # Raw model output validation:
-        if not isinstance(content_data, dict) or not content_data:
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid repository analysis. Please try again."
-            )
-
-        # Overview is strictly required and must be a non-empty string
-        raw_overview = content_data.get("overview")
-        if not isinstance(raw_overview, str) or not raw_overview.strip():
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid repository analysis. Please try again."
-            )
-        content_data["overview"] = raw_overview.strip()
-
-        # Validate types of optional fields when provided
-        if "tech_stack" in content_data:
-            if not isinstance(content_data["tech_stack"], list) or not all(isinstance(t, str) for t in content_data["tech_stack"]):
-                raise HTTPException(
-                    status_code=502,
-                    detail="Unable to generate a valid repository analysis. Please try again."
-                )
-        else:
-            content_data["tech_stack"] = list(ctx.languages.keys())[:5] if ctx.languages else ["General"]
-
-        if "important_files" in content_data:
-            if not isinstance(content_data["important_files"], list) or not all(isinstance(f, str) for f in content_data["important_files"]):
-                raise HTTPException(
-                    status_code=502,
-                    detail="Unable to generate a valid repository analysis. Please try again."
-                )
-        else:
-            content_data["important_files"] = []
-
-        if "quick_start" in content_data:
-            if not isinstance(content_data["quick_start"], list) or not all(isinstance(q, str) for q in content_data["quick_start"]):
-                raise HTTPException(
-                    status_code=502,
-                    detail="Unable to generate a valid repository analysis. Please try again."
-                )
-            if not content_data["quick_start"]:
-                content_data["quick_start"] = [f"git clone https://github.com/{owner}/{repo}.git"]
-        else:
-            content_data["quick_start"] = [f"git clone https://github.com/{owner}/{repo}.git"]
-
-        if "developer_insights" in content_data:
-            if not isinstance(content_data["developer_insights"], dict) or not all(isinstance(v, str) for v in content_data["developer_insights"].values()):
-                raise HTTPException(
-                    status_code=502,
-                    detail="Unable to generate a valid repository analysis. Please try again."
-                )
-        else:
-            content_data["developer_insights"] = {
-                "architecture": "Architecture details unavailable.",
-                "routing": "Routing details unavailable.",
-                "state_management": "State management details unavailable."
-            }
-
-        if "change_plan" in content_data:
-            if not isinstance(content_data["change_plan"], dict):
-                raise HTTPException(
-                    status_code=502,
-                    detail="Unable to generate a valid repository analysis. Please try again."
-                )
-            cp = content_data["change_plan"]
-            if "files_to_modify" in cp and (not isinstance(cp["files_to_modify"], list) or not all(isinstance(f, str) for f in cp["files_to_modify"])):
-                raise HTTPException(
-                    status_code=502,
-                    detail="Unable to generate a valid repository analysis. Please try again."
-                )
-            if "steps" in cp and (not isinstance(cp["steps"], list) or not all(isinstance(s, str) for s in cp["steps"])):
-                raise HTTPException(
-                    status_code=502,
-                    detail="Unable to generate a valid repository analysis. Please try again."
-                )
-            if "files_to_modify" not in cp:
-                cp["files_to_modify"] = []
-            if "steps" not in cp:
-                cp["steps"] = []
-        else:
-            content_data["change_plan"] = {"files_to_modify": [], "steps": []}
-
-        # Build verified paths set from retrieved context (full inventory if available, directory tree preview, selected files)
-        candidate_source = ctx.all_file_paths if getattr(ctx, "all_file_paths", None) else ctx.directory_tree
-        verified_paths = {normalize_repo_path(p) for p in candidate_source if isinstance(p, str)}
-        verified_paths.update({normalize_repo_path(p) for p in ctx.selected_files.keys() if isinstance(p, str)})
-        verified_paths.discard("")
-
-        # Deterministic backend validation of important_files against verified paths
-        validated_files = []
-        for f in content_data["important_files"]:
-            clean_f = normalize_repo_path(f)
-            if clean_f and clean_f in verified_paths and clean_f not in validated_files:
-                validated_files.append(clean_f)
-        # If all were hallucinated or none matched, fallback to verified selected files
-        if not validated_files and ctx.selected_files:
-            validated_files = [normalize_repo_path(k) for k in ctx.selected_files.keys() if normalize_repo_path(k)]
-        content_data["important_files"] = validated_files
-
-        # Deterministic backend validation of change_plan
-        cp = content_data["change_plan"]
-        validated_mods = []
-        for f in cp["files_to_modify"]:
-            clean_f = normalize_repo_path(f)
-            if clean_f and clean_f in verified_paths and clean_f not in validated_mods:
-                validated_mods.append(clean_f)
-        cp["files_to_modify"] = validated_mods
-
-        cleaned_steps = []
-        for s in cp["steps"]:
-            if isinstance(s, str) and s.strip():
-                clean_s = re.sub(r"^(?:\*\*Step\s+\d+:\*\*|\d+[\.\)]|\bStep\s+\d+:?)\s*", "", s.strip(), flags=re.IGNORECASE).strip()
-                if clean_s:
-                    cleaned_steps.append(clean_s)
-        cp["steps"] = cleaned_steps
-
-        # Append deterministic limitation disclosures before final validation
-        disclosures = []
-        if getattr(ctx, "tree_truncated", False):
-            disclosures.append("Note: The repository directory inventory was truncated; some files may not be represented in this analysis.")
-        if not getattr(ctx, "selected_files", None):
-            if getattr(ctx, "readme_content", None):
-                if getattr(ctx, "directory_tree", None):
-                    disclosures.append("Note: Analysis is based on repository README documentation and directory structure only; no source code files were inspected.")
+                if "tech_stack" in raw_data:
+                    if not isinstance(raw_data["tech_stack"], list) or not all(isinstance(t, str) for t in raw_data["tech_stack"]):
+                        return None
                 else:
-                    disclosures.append("Note: Analysis is based on repository README documentation and repository metadata only; directory inventory and source code files were unavailable.")
-            elif getattr(ctx, "directory_tree", None):
-                disclosures.append("Note: Analysis is based on repository directory structure and metadata only; no README or source code files were inspected.")
-            else:
-                disclosures.append("Note: Analysis is based on repository metadata only; directory inventory and source code files were unavailable.")
+                    raw_data["tech_stack"] = list(ctx.languages.keys())[:5] if ctx.languages else ["General"]
 
-        if disclosures:
-            content_data["overview"] = f"{content_data['overview']} {' '.join(disclosures)}"
+                if "important_files" in raw_data:
+                    if not isinstance(raw_data["important_files"], list) or not all(isinstance(f, str) for f in raw_data["important_files"]):
+                        return None
+                else:
+                    raw_data["important_files"] = []
 
-        # Final response validation
-        if not validate_repository_copilot_response(content_data):
-            raise HTTPException(
-                status_code=502,
-                detail="Unable to generate a valid repository analysis. Please try again."
+                if "quick_start" in raw_data:
+                    if not isinstance(raw_data["quick_start"], list) or not all(isinstance(q, str) for q in raw_data["quick_start"]):
+                        return None
+                    if not raw_data["quick_start"]:
+                        raw_data["quick_start"] = [f"git clone https://github.com/{owner}/{repo}.git"]
+                else:
+                    raw_data["quick_start"] = [f"git clone https://github.com/{owner}/{repo}.git"]
+
+                if "developer_insights" in raw_data:
+                    if not isinstance(raw_data["developer_insights"], dict) or not all(isinstance(v, str) for v in raw_data["developer_insights"].values()):
+                        return None
+                else:
+                    raw_data["developer_insights"] = {
+                        "architecture": "Architecture details unavailable.",
+                        "routing": "Routing details unavailable.",
+                        "state_management": "State management details unavailable."
+                    }
+
+                if "change_plan" in raw_data:
+                    if not isinstance(raw_data["change_plan"], dict):
+                        return None
+                    cp = raw_data["change_plan"]
+                    if "files_to_modify" in cp and (not isinstance(cp["files_to_modify"], list) or not all(isinstance(f, str) for f in cp["files_to_modify"])):
+                        return None
+                    if "steps" in cp and (not isinstance(cp["steps"], list) or not all(isinstance(s, str) for s in cp["steps"])):
+                        return None
+                    if "files_to_modify" not in cp:
+                        cp["files_to_modify"] = []
+                    if "steps" not in cp:
+                        cp["steps"] = []
+                else:
+                    raw_data["change_plan"] = {"files_to_modify": [], "steps": []}
+
+                candidate_source = ctx.all_file_paths if getattr(ctx, "all_file_paths", None) else ctx.directory_tree
+                verified_paths = {normalize_repo_path(p) for p in candidate_source if isinstance(p, str)}
+                verified_paths.update({normalize_repo_path(p) for p in ctx.selected_files.keys() if isinstance(p, str)})
+                verified_paths.discard("")
+
+                validated_files = []
+                for f in raw_data["important_files"]:
+                    clean_f = normalize_repo_path(f)
+                    if clean_f and clean_f in verified_paths and clean_f not in validated_files:
+                        validated_files.append(clean_f)
+                if not validated_files and ctx.selected_files:
+                    validated_files = [normalize_repo_path(k) for k in ctx.selected_files.keys() if normalize_repo_path(k)]
+                raw_data["important_files"] = validated_files
+
+                cp = raw_data["change_plan"]
+                validated_mods = []
+                for f in cp["files_to_modify"]:
+                    clean_f = normalize_repo_path(f)
+                    if clean_f and clean_f in verified_paths and clean_f not in validated_mods:
+                        validated_mods.append(clean_f)
+                cp["files_to_modify"] = validated_mods
+
+                cleaned_steps = []
+                for s in cp["steps"]:
+                    if isinstance(s, str) and s.strip():
+                        clean_s = re.sub(r"^(?:\*\*Step\s+\d+:\*\*|\d+[\.\)]|\bStep\s+\d+:?)\s*", "", s.strip(), flags=re.IGNORECASE).strip()
+                        if clean_s:
+                            cleaned_steps.append(clean_s)
+                cp["steps"] = cleaned_steps
+
+                disclosures = []
+                if getattr(ctx, "tree_truncated", False):
+                    disclosures.append("Note: The repository directory inventory was truncated; some files may not be represented in this analysis.")
+                if not getattr(ctx, "selected_files", None):
+                    if getattr(ctx, "readme_content", None):
+                        if getattr(ctx, "directory_tree", None):
+                            disclosures.append("Note: Analysis is based on repository README documentation and directory structure only; no source code files were inspected.")
+                        else:
+                            disclosures.append("Note: Analysis is based on repository README documentation and repository metadata only; directory inventory and source code files were unavailable.")
+                    elif getattr(ctx, "directory_tree", None):
+                        disclosures.append("Note: Analysis is based on repository directory structure and metadata only; no README or source code files were inspected.")
+                    else:
+                        disclosures.append("Note: Analysis is based on repository metadata only; directory inventory and source code files were unavailable.")
+
+                if disclosures:
+                    raw_data["overview"] = f"{raw_data['overview']} {' '.join(disclosures)}"
+
+                return raw_data
+
+            content_data = _invoke_structured_ai(
+                tool_name="Repository Copilot",
+                system_message=system_message,
+                user_content=user_content,
+                response_schema=REPO_COPILOT_RESPONSE_SCHEMA,
+                validator=validate_repository_copilot_response,
+                upstream_error_detail="Repository analysis service temporarily unavailable.",
+                invalid_output_detail="Unable to generate a valid repository analysis. Please try again.",
+                post_normalize=_normalize_repo_output,
             )
 
         outcome_success = True
