@@ -639,3 +639,121 @@ class TestStructuredAIReliability:
         assert mock_llm.call_count == 1
         mock_log.assert_called_once()
         assert mock_log.call_args.kwargs["success"] is False
+
+    @patch("main.log_session")
+    @patch("main.PdfReader")
+    @patch("main.client.chat.completions.create")
+    @patch("main.verify_firebase_token", return_value="uid_resume_relevance")
+    def test_resume_relevance_classification_rejects_non_resume_with_400_and_preserves_contract(
+        self, mock_verify, mock_llm, mock_reader, mock_log
+    ):
+        page = MagicMock()
+        page.extract_text.return_value = "Standard operating workflow for deployment rollback and container health checks."
+        mock_reader.return_value = MagicMock(is_encrypted=False, pages=[page])
+        mock_llm.return_value = self._mock_choice_response(json.dumps({
+            "is_resume": False,
+            "score": 0,
+            "strengths": [],
+            "improvements": [],
+            "keywords": [],
+        }))
+
+        res_non_resume = make_post(
+            "/api/review-resume",
+            files={"file": ("workflow.pdf", b"%PDF-1.4 workflow", "application/pdf")},
+            data={"id_token": "tok"},
+        )
+        assert res_non_resume.status_code == 400
+        assert res_non_resume.json()["detail"] == "This document does not appear to be a resume. Please upload a valid resume PDF."
+        assert "score" not in res_non_resume.json()
+        mock_log.assert_called_once()
+        assert mock_log.call_args.kwargs["success"] is False
+
+        # Valid resume preserves exact response shape without leaking is_resume
+        mock_log.reset_mock()
+        page.extract_text.return_value = "Fresher CS Graduate | B.Tech 2026 | Python, React | Built Capstone Project"
+        mock_llm.return_value = self._mock_choice_response(json.dumps({
+            "is_resume": True,
+            "score": 78,
+            "strengths": ["Clear project highlight"],
+            "improvements": ["Add measurable outcomes"],
+            "keywords": ["Python", "React"],
+        }))
+        res_valid = make_post(
+            "/api/review-resume",
+            files={"file": ("fresher.pdf", b"%PDF-1.4 resume", "application/pdf")},
+            data={"id_token": "tok"},
+        )
+        assert res_valid.status_code == 200
+        body = res_valid.json()
+        assert set(body.keys()) == {"score", "strengths", "improvements", "keywords"}
+        assert "is_resume" not in body
+        mock_log.assert_called_once()
+        assert mock_log.call_args.kwargs["success"] is True
+
+    @patch("main.log_session")
+    @patch("main.fetch_repository_context")
+    @patch("main.client.chat.completions.create")
+    @patch("main.verify_firebase_token", return_value="uid_repo_goal_fb")
+    def test_repository_copilot_irrelevant_goal_distinguishes_absence_vs_incomplete_evidence(
+        self, mock_verify, mock_llm, mock_ctx, mock_log
+    ):
+        # 1. Inspected files cover tree cleanly, no DB functionality matched -> inspected absence + alternative goal
+        ctx_full = MagicMock(
+            is_empty=False,
+            tree_truncated=False,
+            selected_files={"package.json": '{"name":"react"}', "src/index.js": "export default {};"},
+            readme_content="# React",
+            directory_tree=["package.json", "src/index.js"],
+            all_file_paths={"package.json", "src/index.js"},
+            languages={"JavaScript": 100},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200,
+        )
+        ctx_full.to_prompt_context.return_value = "<repository_context>react</repository_context>"
+        mock_ctx.return_value = ctx_full
+        mock_llm.return_value = self._mock_choice_response(json.dumps({
+            "overview": "UI library with no database layer.",
+            "tech_stack": ["JavaScript"],
+            "important_files": ["package.json"],
+            "quick_start": ["npm install"],
+            "developer_insights": {"architecture": "UI", "routing": "None", "state_management": "Hooks"},
+            "change_plan": {"files_to_modify": [], "steps": []},
+        }))
+
+        res_abs = make_post(
+            "/api/repository-copilot",
+            json_data={"id_token": "tok", "repo_url": "https://github.com/facebook/react", "goal": "Map DB Schema"},
+        )
+        assert res_abs.status_code == 200
+        plan_abs = res_abs.json()["change_plan"]
+        assert plan_abs["files_to_modify"] == []
+        assert len(plan_abs["steps"]) == 2
+        assert "inspected repository structure" in plan_abs["steps"][0].lower()
+        assert "suggested alternative goal" in plan_abs["steps"][1].lower()
+
+        # 2. Truncated/missing source files -> unavailable/incomplete evidence distinction
+        ctx_limited = MagicMock(
+            is_empty=False,
+            tree_truncated=True,
+            selected_files={},
+            readme_content="# Repo",
+            directory_tree=["README.md"],
+            all_file_paths={"README.md"},
+            languages={"Python": 100},
+            failure_reason=None,
+            error_message=None,
+            upstream_status=200,
+        )
+        ctx_limited.to_prompt_context.return_value = "<repository_context>limited</repository_context>"
+        mock_ctx.return_value = ctx_limited
+        res_lim = make_post(
+            "/api/repository-copilot",
+            json_data={"id_token": "tok", "repo_url": "https://github.com/org/huge", "goal": "Map DB Schema"},
+        )
+        assert res_lim.status_code == 200
+        plan_lim = res_lim.json()["change_plan"]
+        assert plan_lim["files_to_modify"] == []
+        assert "incomplete" in plan_lim["steps"][0].lower()
+        assert "suggested alternative goal" in plan_lim["steps"][1].lower()

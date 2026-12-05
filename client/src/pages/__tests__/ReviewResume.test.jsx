@@ -829,6 +829,7 @@ describe("ReviewResume", () => {
 
     for (const [status, detail] of [
       [400, "PDF document exceeds the maximum allowed page limit."],
+      [400, "This document does not appear to be a resume. Please upload a valid resume PDF."],
       [413, "PDF file exceeds the maximum allowed size."],
       [429, "Rate limit exceeded. Please wait a moment and try again."],
       [503, "Service is currently busy handling AI requests. Please try again shortly."],

@@ -908,26 +908,38 @@ const RepositoryCopilot = () => {
                       gap: 12,
                     }}
                   >
-                    {result.change_plan?.steps?.map((step, idx) => (
-                      <div
-                        key={idx}
+                    {result.change_plan?.steps && result.change_plan.steps.length > 0 ? (
+                      result.change_plan.steps.map((step, idx) => (
+                        <div
+                          key={idx}
+                          style={{
+                            background: "#111",
+                            border: `1px solid ${BORDER}`,
+                            padding: 16,
+                            borderRadius: 8,
+                            display: "flex",
+                            gap: 16,
+                          }}
+                        >
+                          <div style={{ color: TECH_BLUE, ...F }}>
+                            {String(idx + 1).padStart(2, "0")}
+                          </div>
+                          <div style={{ color: "#d1d1d1", fontSize: 14 }}>
+                            {step}
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <span
                         style={{
-                          background: "#111",
-                          border: `1px solid ${BORDER}`,
-                          padding: 16,
-                          borderRadius: 8,
-                          display: "flex",
-                          gap: 16,
+                          color: INK2,
+                          fontSize: 13,
+                          ...F,
                         }}
                       >
-                        <div style={{ color: TECH_BLUE, ...F }}>
-                          {String(idx + 1).padStart(2, "0")}
-                        </div>
-                        <div style={{ color: "#d1d1d1", fontSize: 14 }}>
-                          {step}
-                        </div>
-                      </div>
-                    ))}
+                        No actionable steps generated for this goal. Try requesting an architectural overview or component flow analysis.
+                      </span>
+                    )}
                   </div>
                 </div>
               )}

@@ -963,6 +963,9 @@ def validate_debug_response(data) -> bool:
     if not check_finite_numbers(data):
         return False
 
+    if "is_resume" in data and not isinstance(data["is_resume"], bool):
+        return False
+
     conf = data.get("confidence")
     if isinstance(conf, bool) or not isinstance(conf, (int, float)):
         return False
@@ -1008,6 +1011,9 @@ def validate_explain_response(data) -> bool:
         return False
 
     if not check_finite_numbers(data):
+        return False
+
+    if "is_resume" in data and not isinstance(data["is_resume"], bool):
         return False
 
     summary = data.get("summary")
@@ -1085,12 +1091,13 @@ RESUME_RESPONSE_SCHEMA = {
     "schema": {
         "type": "object",
         "properties": {
+            "is_resume": {"type": "boolean"},
             "score": {"type": "integer"},
             "strengths": {"type": "array", "items": {"type": "string"}},
             "improvements": {"type": "array", "items": {"type": "string"}},
             "keywords": {"type": "array", "items": {"type": "string"}},
         },
-        "required": ["score", "strengths", "improvements", "keywords"],
+        "required": ["is_resume", "score", "strengths", "improvements", "keywords"],
         "additionalProperties": False,
     },
 }
@@ -1444,6 +1451,9 @@ def validate_resume_analysis(data) -> bool:
     if not check_finite_numbers(data):
         return False
 
+    if "is_resume" in data and not isinstance(data["is_resume"], bool):
+        return False
+
     score = data.get("score")
     if isinstance(score, bool) or not isinstance(score, (int, float)):
         return False
@@ -1544,17 +1554,21 @@ def review_resume(id_token: str = Form(""), file: UploadFile = File(...)):
 
             system_message = {
                 "role": "system",
-                "content": """You are an expert ATS Resume Reviewer. Return ONLY a valid JSON object matching this exact schema (no extra keys):
+                "content": """You are an expert ATS Resume Reviewer. First classify whether the uploaded text is a resume or CV (including fresher, student, experienced, academic CVs, portfolio resumes, and short or unconventional resumes). Only set is_resume to false when the document is clearly unrelated to a personal career/academic profile (such as a workflow specification, technical manual, source code, invoice, form, textbook, or generic article). When uncertain, err on is_resume: true.
+
+Return ONLY a valid JSON object matching this exact schema (no extra keys):
 {
+  "is_resume": true,
   "score": 85,
   "strengths": ["Strength 1"],
   "improvements": ["Improvement 1"],
   "keywords": ["Keyword 1"]
 }
 Rules:
-- Return ONLY JSON matching all 4 required keys: score, strengths, improvements, keywords.
-- score must be an integer from 0 to 100.
-- strengths, improvements, and keywords must be arrays of concise strings.
+- Return ONLY JSON matching all 5 required keys: is_resume, score, strengths, improvements, keywords.
+- is_resume must be a boolean.
+- If is_resume is false: set score to 0 and return empty arrays [] for strengths, improvements, and keywords (do not evaluate ATS score).
+- If is_resume is true: score must be an integer from 0 to 100, and strengths, improvements, and keywords must be arrays of concise strings.
 - No markdown fences."""
             }
 
@@ -1567,6 +1581,13 @@ Rules:
                 upstream_error_detail="Resume analysis service temporarily unavailable.",
                 invalid_output_detail="Unable to generate a valid resume analysis. Please try again.",
             )
+
+            if content_data.get("is_resume") is False:
+                raise HTTPException(
+                    status_code=400,
+                    detail="This document does not appear to be a resume. Please upload a valid resume PDF.",
+                )
+            content_data.pop("is_resume", None)
 
         outcome_success = True
         return content_data
@@ -1601,6 +1622,9 @@ def validate_repository_copilot_response(data: dict) -> bool:
         return False
 
     if not check_finite_numbers(data):
+        return False
+
+    if "is_resume" in data and not isinstance(data["is_resume"], bool):
         return False
 
     overview = data.get("overview")
@@ -1801,9 +1825,10 @@ CRITICAL RULES:
    - In developer_insights, if an architectural pattern (like routing or state management) is not evident from the provided code, explicitly state that it is not evident rather than guessing.
 3. CHANGE PLAN:
    - Always provide a meaningful change_plan when a user goal is provided.
-   - files_to_modify MUST contain ONLY concrete relative file paths from the provided repository files.
+   - files_to_modify MUST contain ONLY concrete relative file paths from the provided repository files. Never invent file paths or implementation steps.
    - If the user's goal is to MODIFY or FIX, list the files that need changes and specific implementation steps.
    - If the user's goal is to UNDERSTAND or ANALYZE, list the relevant files to inspect and investigation steps.
+   - If the goal is irrelevant or no matching functionality is observed: keep files_to_modify as [], never leave steps empty, never claim global absence if only a subset of files was inspected (state whether functionality was not observed in the inspected files/tree or whether evidence is incomplete due to truncated/unavailable files), and include a step suggesting a relevant alternative analysis goal grounded in this repository's observed stack.
    - The "steps" field MUST be an array of separate step strings without numbering prefixes (e.g. do not include "1.", "2.").
    - Each step must contain exactly one actionable step.
 4. FORMAT: Return ONLY the JSON object, no markdown code fences, no commentary."""
@@ -1893,6 +1918,28 @@ CRITICAL RULES:
                         clean_s = re.sub(r"^(?:\*\*Step\s+\d+:\*\*|\d+[\.\)]|\bStep\s+\d+:?)\s*", "", s.strip(), flags=re.IGNORECASE).strip()
                         if clean_s:
                             cleaned_steps.append(clean_s)
+
+                if isinstance(req.goal, str) and req.goal.strip() and not cp["files_to_modify"]:
+                    stack_label = ", ".join(raw_data.get("tech_stack")[:3]) if raw_data.get("tech_stack") else "detected repository technologies"
+                    evidence_limited = bool(
+                        getattr(ctx, "tree_truncated", False)
+                        or not getattr(ctx, "selected_files", None)
+                        or len(getattr(ctx, "all_file_paths", set()) or set()) > len(getattr(ctx, "selected_files", {}) or {})
+                    )
+                    if not cleaned_steps:
+                        if evidence_limited:
+                            cleaned_steps.append(
+                                "Evidence for this goal is incomplete because only a bounded subset of repository files and paths was inspected."
+                            )
+                        else:
+                            cleaned_steps.append(
+                                "No files or components matching this goal were found in the inspected repository structure and retrieved source files."
+                            )
+                    if not any("alternative goal" in s.lower() for s in cleaned_steps):
+                        cleaned_steps.append(
+                            f"Suggested alternative goal: Ask for an architectural overview, entry-point flow, or component breakdown focused on {stack_label}."
+                        )
+
                 cp["steps"] = cleaned_steps
 
                 disclosures = []

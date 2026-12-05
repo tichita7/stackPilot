@@ -217,7 +217,8 @@ const ReviewResume = () => {
             detail === "Invalid or unreadable PDF document." ||
             detail === "Password-protected PDF documents are not supported." ||
             detail === "PDF document contains no readable text. Please upload a text-based PDF." ||
-            detail === "PDF document exceeds the maximum allowed page limit."
+            detail === "PDF document exceeds the maximum allowed page limit." ||
+            detail === "This document does not appear to be a resume. Please upload a valid resume PDF."
           ) {
             throw new SafeToolError(detail);
           }

@@ -616,6 +616,17 @@ describe("RepositoryCopilot", () => {
       screen.getByText("No specific files targeted for modification."),
     ).toBeInTheDocument();
 
+    enqueueJsonResponse(
+      createValidCopilotPayload({
+        change_plan: { files_to_modify: [], steps: [] },
+      }),
+    );
+    await fillAndSubmitRepo(user, "https://github.com/owner/empty-steps");
+    await user.click(screen.getByRole("button", { name: "Change Plan" }));
+    expect(
+      screen.getByText(/No actionable steps generated for this goal/i),
+    ).toBeInTheDocument();
+
     // README-only disclosure + 11 steps (checks 01..11 without "010"/"011")
     const elevenSteps = Array.from({ length: 11 }, (_, i) => `Refactor step ${i + 1}`);
     enqueueJsonResponse(
