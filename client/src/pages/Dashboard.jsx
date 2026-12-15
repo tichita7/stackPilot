@@ -421,19 +421,23 @@ const Dashboard = () => {
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          height: 64,
+          flexWrap: "wrap",
+          gap: 12,
+          minHeight: 64,
+          padding: "10px 0",
           borderBottom: `1px solid ${BORDER}`,
           marginBottom: 32,
         }}
       >
         <NavLogo />
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           {[
             { n: "Repository CoPilot", p: "/ai/repository-copilot" },
             { n: "Debug Assistant", p: "/ai/debug-assistant" },
             { n: "Code Explain", p: "/ai/code-explain" },
             { n: "Review Resume", p: "/ai/review-resume" },
+            { n: "NeoShell", p: "/ai/neoshell" },
           ].map((t) => (
             <button
               key={t.n}

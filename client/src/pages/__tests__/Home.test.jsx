@@ -53,6 +53,10 @@ function HomeHarness() {
           path="/ai/review-resume"
           element={<div>Review Resume Destination</div>}
         />
+        <Route
+          path="/ai/neoshell"
+          element={<div>NeoShell Destination</div>}
+        />
       </Routes>
     </MemoryRouter>
   );
@@ -224,6 +228,7 @@ describe("Home", () => {
       ["Debug Assistant", "/ai/debug-assistant"],
       ["Code Explain", "/ai/code-explain"],
       ["Review Resume", "/ai/review-resume"],
+      ["NeoShell — AI Shell Assistant", "/ai/neoshell"],
     ];
 
     for (const [title, expectedPath] of toolCases) {

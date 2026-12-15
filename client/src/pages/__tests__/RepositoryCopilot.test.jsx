@@ -78,6 +78,10 @@ function RepositoryCopilotHarness({ initialEntry = ROUTE_PATH }) {
           element={<div>Review Resume Destination</div>}
         />
         <Route
+          path="/ai/neoshell"
+          element={<div>NeoShell Destination</div>}
+        />
+        <Route
           path="/ai/repository-copilot"
           element={<RepositoryCopilot />}
         />
@@ -351,6 +355,7 @@ describe("RepositoryCopilot", () => {
     { buttonName: "Debug Assistant", expectedPath: "/ai/debug-assistant", expectedText: "Debug Assistant Destination" },
     { buttonName: "Code Explainer", expectedPath: "/ai/code-explain", expectedText: "Code Explainer Destination" },
     { buttonName: "Review Resume", expectedPath: "/ai/review-resume", expectedText: "Review Resume Destination" },
+    { buttonName: "NeoShell", expectedPath: "/ai/neoshell", expectedText: "NeoShell Destination" },
   ])("navigates to $expectedPath when clicking $buttonName", async ({ buttonName, expectedPath, expectedText }) => {
     const user = userEvent.setup();
     renderRepositoryCopilot();

@@ -127,7 +127,7 @@ const Home = () => {
 
   // Typing effect for hero subtitle
   const fullText =
-    "Debug errors, explain code, analyze repositories, and check your resume score — all from one AI workspace.";
+    "Debug errors, explain code, generate safe shell commands, analyze repositories, and check your resume score — all from one AI workspace.";
   useEffect(() => {
     let i = 0;
     const iv = setInterval(() => {
@@ -194,6 +194,13 @@ const Home = () => {
       desc: "ATS score & feedback",
       color: "#eab308",
       path: "/ai/review-resume",
+    },
+    {
+      num: "05",
+      tool: "neoshell",
+      desc: "safe shell command assistant",
+      color: "#4ade80",
+      path: "/ai/neoshell",
     },
   ];
 
@@ -639,7 +646,7 @@ const Home = () => {
                 letterSpacing: "0.08em",
               }}
             >
-              // LOADED 4 DEVELOPER TOOLS
+              // LOADED 5 DEVELOPER TOOLS
             </span>
           </div>
 
@@ -753,7 +760,7 @@ const Home = () => {
         }}
       >
         {[
-          ["4", "AI tools"],
+          ["5", "AI tools"],
           ["<1s", "avg response"],
           ["70B", "model params"],
           ["100%", "dev-focused"],
@@ -843,7 +850,7 @@ const Home = () => {
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(2,1fr)",
+            gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
             gap: 1,
             background: BORDER,
             border: `1px solid ${BORDER}`,
@@ -1136,7 +1143,7 @@ const Home = () => {
             },
             {
               q: "Which tools are available right now?",
-              a: "Repository Copilot, Debug Assistant, Code Explain, and Resume Reviewer — with more coming soon.",
+              a: "Repository Copilot, Debug Assistant, Code Explain, Resume Reviewer, and NeoShell — AI Shell Assistant.",
             },
           ].map(({ q, a }) => (
             <FAQItem

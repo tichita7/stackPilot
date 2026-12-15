@@ -1,6 +1,6 @@
 # StackPilot
 
-**StackPilot** is an authenticated full-stack AI developer workspace designed to streamline four high-frequency engineering workflows — debugging failures, explaining unfamiliar code, ATS-style resume review, and source-grounded GitHub repository exploration — with deterministic backend validation, isolated per-user analytics, and production-grade reliability safeguards.
+**StackPilot** is an authenticated full-stack AI developer workspace designed to streamline five high-frequency engineering workflows — debugging failures, explaining unfamiliar code, ATS-style resume review, source-grounded GitHub repository exploration, and safe shell command generation — with deterministic backend validation, isolated per-user analytics, and production-grade reliability safeguards.
 
 - **Live Web App (Vercel):** https://stack-pilot-agentic.vercel.app
 - **Production API (Render):** https://stackpilot-oom6.onrender.com
@@ -21,6 +21,7 @@ Generic chat interfaces produce brittle, unvalidated prose that breaks UI parser
 | **Code Explain** | `/ai/code-explain` | Evaluates syntax/completeness before explaining logic; returns summary, step-by-step breakdown, time/space complexity, and improvement suggestions without fabricated execution claims. |
 | **Resume Reviewer** | `/ai/review-resume` | Parses text-based PDFs via `pypdf` (`<= 5 MB`, `<= 25` pages, `<= 30,000` extracted characters), classifies document relevance inside the structured AI call (rejecting non-resumes with HTTP `400`), and returns ATS score (`0–100`), strengths, improvements, and keywords. |
 | **Repository Copilot** | `/ai/repository-copilot` | Inspects public GitHub repositories via bounded REST retrieval and generates grounded architecture insights, important files, quick-start commands, and multi-step change/investigation plans. |
+| **NeoShell — AI Shell Assistant** | `/ai/neoshell` | Generates copy-only Linux, macOS, and Windows PowerShell commands with step-by-step explanations, deterministic heuristic safety checks, structured critical-risk refusals, and high-risk copy confirmation gates (never executes commands). |
 
 ---
 
@@ -56,13 +57,13 @@ Instead of relying on RAG, vector databases, or autonomous multi-agent loops, Re
 - **Data Hygiene & Grounding:** Excludes dependency trees, binaries, lockfiles, and `.env` / key files; redacts recognizable API keys/tokens in memory; strips hallucinated file paths absent from retrieved context; and appends deterministic disclosures whenever trees are truncated or source code is unavailable.
 
 ### 2. Structured AI Responses & Bounded Regeneration ([main.py](server/main.py))
-- All four endpoints call **OpenAI GPT-OSS 20B via Groq** (`openai/gpt-oss-20b`) with `response_format={"type": "json_schema", "strict": True}`, `temperature=0.1`, `reasoning_effort="low"`, and `max_completion_tokens=2048` (configurable).
+- All five endpoints call **OpenAI GPT-OSS 20B via Groq** (`openai/gpt-oss-20b`) with `response_format={"type": "json_schema", "strict": True}`, `temperature=0.1`, `reasoning_effort="low"`, and `max_completion_tokens=2048` (configurable).
 - A shared `_invoke_structured_ai` orchestrator validates JSON syntax, numeric finiteness (`NaN`/`Inf` rejection), and strict schema field types, permitting **at most one controlled regeneration retry** within the remaining `GROQ_TIMEOUT_SECONDS` (`30.0s`) deadline on `json_validate_failed`, empty content, truncated JSON, or schema mismatches.
 - Non-schema failures (`RateLimitError` → HTTP `429`, timeouts/upstream faults → HTTP `500`, auth/input errors → `401`/`400`/`413`) are never blindly retried, and raw provider exceptions are never returned to clients.
 
 ### 3. Firebase Authentication & Frontend Session Isolation
 - Protected backend routes verify Firebase ID tokens via `firebase_admin.auth.verify_id_token`; `/api/dashboard-analytics/{uid}` additionally enforces `token_uid == uid` (`403 Forbidden` on mismatch).
-- React pages ([Dashboard.jsx](client/src/pages/Dashboard.jsx), [DebugAssistant.jsx](client/src/pages/DebugAssistant.jsx), [CodeExplain.jsx](client/src/pages/CodeExplain.jsx), [ReviewResume.jsx](client/src/pages/ReviewResume.jsx), [RepositoryCopilot.jsx](client/src/pages/RepositoryCopilot.jsx)) isolate concurrent or stale responses via `AbortController`, synchronous `useRef` submission locks, live `auth.currentUser` UID checks, and auth-session generation counters.
+- React pages ([Dashboard.jsx](client/src/pages/Dashboard.jsx), [DebugAssistant.jsx](client/src/pages/DebugAssistant.jsx), [CodeExplain.jsx](client/src/pages/CodeExplain.jsx), [ReviewResume.jsx](client/src/pages/ReviewResume.jsx), [RepositoryCopilot.jsx](client/src/pages/RepositoryCopilot.jsx), [NeoShell.jsx](client/src/pages/NeoShell.jsx)) isolate concurrent or stale responses via `AbortController`, synchronous `useRef` submission locks, live `auth.currentUser` UID checks, and auth-session generation counters.
 
 ### 4. PostgreSQL Pooling & Dynamic Dashboard Analytics
 - Uses `psycopg2.pool.ThreadedConnectionPool` (`minconn=2`, `maxconn=10`) with TCP keepalives, configurable `connect_timeout`, and pre-query `SELECT 1;` liveness checks (cleaning up read-check transactions and discarding stale idle connections up to `3` attempts before raising HTTP `503`).

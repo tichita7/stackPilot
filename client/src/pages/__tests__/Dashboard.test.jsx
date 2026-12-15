@@ -56,6 +56,10 @@ function DashboardHarness({ initialEntry = "/ai", strict = false }) {
           path="/ai/review-resume"
           element={<div>Review Resume Destination</div>}
         />
+        <Route
+          path="/ai/neoshell"
+          element={<div>NeoShell Destination</div>}
+        />
       </Routes>
     </MemoryRouter>
   );
@@ -594,12 +598,13 @@ describe("Dashboard", () => {
     expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
-  it("navigates to all four AI tools and home cleanly", async () => {
+  it("navigates to all five AI tools and home cleanly", async () => {
     const routes = [
       ["Repository CoPilot", "/ai/repository-copilot"],
       ["Debug Assistant", "/ai/debug-assistant"],
       ["Code Explain", "/ai/code-explain"],
       ["Review Resume", "/ai/review-resume"],
+      ["NeoShell", "/ai/neoshell"],
     ];
 
     for (const [buttonLabel, expectedPath] of routes) {

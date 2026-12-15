@@ -1,4 +1,4 @@
-import { FolderSearch, Bug, Code2, FileSearch } from "lucide-react";
+import { FolderSearch, Bug, Code2, FileSearch, Terminal } from "lucide-react";
 
 export const AiToolsData = [
   {
@@ -32,5 +32,13 @@ export const AiToolsData = [
     Icon: FileSearch,
     bg: { from: "#eab308", to: "#eacc37" },
     path: "/ai/review-resume",
+  },
+  {
+    title: "NeoShell — AI Shell Assistant",
+    description:
+      "Generate OS-specific shell commands from natural language with explanations and deterministic safety checks.",
+    Icon: Terminal,
+    bg: { from: "#10b981", to: "#059669" },
+    path: "/ai/neoshell",
   },
 ];

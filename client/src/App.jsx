@@ -11,6 +11,7 @@ import DebugAssistant from "./pages/DebugAssistant";
 import CodeExplain from "./pages/CodeExplain";
 import ReviewResume from "./pages/ReviewResume";
 import RepositoryCopilot from "./pages/RepositoryCopilot";
+import NeoShell from "./pages/NeoShell";
 
 const getAuthUid = (user) =>
   user && typeof user.uid === "string" && user.uid.trim().length > 0
@@ -101,6 +102,14 @@ const App = () => {
         element={
           <ProtectedRoute user={user} loaded={loaded}>
             <ReviewResume />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/ai/neoshell"
+        element={
+          <ProtectedRoute user={user} loaded={loaded}>
+            <NeoShell />
           </ProtectedRoute>
         }
       />

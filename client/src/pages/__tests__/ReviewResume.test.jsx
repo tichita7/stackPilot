@@ -83,6 +83,10 @@ function ReviewResumeHarness({ initialEntry = ROUTE_PATH }) {
           path="/ai/code-explain"
           element={<div>Code Explainer Destination</div>}
         />
+        <Route
+          path="/ai/neoshell"
+          element={<div>NeoShell Destination</div>}
+        />
         <Route path="/ai/review-resume" element={<ReviewResume />} />
       </Routes>
     </MemoryRouter>
@@ -332,6 +336,7 @@ describe("ReviewResume", () => {
     { buttonName: "Repo CoPilot", expectedPath: "/ai/repository-copilot", expectedText: "Repo CoPilot Destination" },
     { buttonName: "Debug Assistant", expectedPath: "/ai/debug-assistant", expectedText: "Debug Assistant Destination" },
     { buttonName: "Code Explainer", expectedPath: "/ai/code-explain", expectedText: "Code Explainer Destination" },
+    { buttonName: "NeoShell", expectedPath: "/ai/neoshell", expectedText: "NeoShell Destination" },
   ])("navigates to $expectedPath when clicking $buttonName", async ({ buttonName, expectedPath, expectedText }) => {
     const user = userEvent.setup();
     renderReviewResume();
