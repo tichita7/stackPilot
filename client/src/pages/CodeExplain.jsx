@@ -323,19 +323,23 @@ const CodeExplain = () => {
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          height: 64,
+          flexWrap: "wrap",
+          gap: 12,
+          minHeight: 64,
+          padding: "10px 0",
           borderBottom: `1px solid ${BORDER}`,
           marginBottom: 48,
         }}
       >
         <NavLogo />
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           {[
             { n: "Dashboard", p: "/ai" },
-            { n: "Repo CoPilot", p: "/ai/repository-copilot" },
+            { n: "Repo Copilot", p: "/ai/repository-copilot" },
             { n: "Debug Assistant", p: "/ai/debug-assistant" },
-            { n: "Review Resume", p: "/ai/review-resume" },
+            { n: "Resume Review", p: "/ai/review-resume" },
+            { n: "Shell Assistant", p: "/ai/neoshell" },
           ].map((t) => (
             <button
               key={t.n}

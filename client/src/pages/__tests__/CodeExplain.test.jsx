@@ -74,6 +74,10 @@ function CodeExplainHarness({ initialEntry = ROUTE_PATH }) {
           path="/ai/review-resume"
           element={<div>Review Resume Destination</div>}
         />
+        <Route
+          path="/ai/neoshell"
+          element={<div>NeoShell Destination</div>}
+        />
         <Route path="/ai/code-explain" element={<CodeExplain />} />
       </Routes>
     </MemoryRouter>
@@ -368,7 +372,7 @@ describe("CodeExplain", () => {
     const submitButton = screen.getByRole("button", { name: IDLE_SUBMIT_LABEL });
     expect(submitButton).toBeEnabled();
     expect(screen.queryByRole("button", { name: /grace/i })).not.toBeInTheDocument();
-    expect(screen.getAllByRole("button")).toHaveLength(5);
+    expect(screen.getAllByRole("button")).toHaveLength(6);
   });
 
   // CE-02
@@ -398,8 +402,8 @@ describe("CodeExplain", () => {
       expectedDestinationText: "Dashboard Destination",
     },
     {
-      label: "Repo CoPilot button",
-      triggerText: "Repo CoPilot",
+      label: "Repo Copilot button",
+      triggerText: "Repo Copilot",
       expectedPath: "/ai/repository-copilot",
       expectedDestinationText: "Repo CoPilot Destination",
     },
@@ -410,10 +414,16 @@ describe("CodeExplain", () => {
       expectedDestinationText: "Debug Assistant Destination",
     },
     {
-      label: "Review Resume button",
-      triggerText: "Review Resume",
+      label: "Resume Review button",
+      triggerText: "Resume Review",
       expectedPath: "/ai/review-resume",
       expectedDestinationText: "Review Resume Destination",
+    },
+    {
+      label: "Shell Assistant button",
+      triggerText: "Shell Assistant",
+      expectedPath: "/ai/neoshell",
+      expectedDestinationText: "NeoShell Destination",
     },
     {
       label: "NavLogo branding",

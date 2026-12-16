@@ -1,6 +1,6 @@
 # StackPilot
 
-**StackPilot** is an authenticated full-stack AI developer workspace designed to streamline four high-frequency engineering workflows — debugging failures, explaining unfamiliar code, ATS-style resume review, and source-grounded GitHub repository exploration — with deterministic backend validation, isolated per-user analytics, and production-grade reliability safeguards.
+**StackPilot** is an authenticated full-stack AI developer workspace designed to streamline five high-frequency engineering workflows — debugging failures, explaining unfamiliar code, ATS-style resume review, source-grounded GitHub repository exploration, and safe shell command generation — with deterministic backend validation, isolated per-user analytics, and production-grade reliability safeguards.
 
 - **Live Web App (Vercel):** https://stack-pilot-agentic.vercel.app
 - **Production API (Render):** https://stackpilot-oom6.onrender.com
@@ -19,8 +19,9 @@ Generic chat interfaces produce brittle, unvalidated prose that breaks UI parser
 | :--- | :--- | :--- |
 | **Debug Assistant** | `/ai/debug-assistant` | Diagnoses error traces and source snippets; returns confidence (`0–100`), root cause, technical explanation steps, optional corrected code string, and prevention tips. |
 | **Code Explain** | `/ai/code-explain` | Evaluates syntax/completeness before explaining logic; returns summary, step-by-step breakdown, time/space complexity, and improvement suggestions without fabricated execution claims. |
-| **Resume Reviewer** | `/ai/review-resume` | Parses text-based PDFs via `pypdf` (`<= 5 MB`, `<= 25` pages, `<= 30,000` extracted characters), classifies document relevance inside the structured AI call (rejecting non-resumes with HTTP `400`), and returns ATS score (`0–100`), strengths, improvements, and keywords. |
-| **Repository Copilot** | `/ai/repository-copilot` | Inspects public GitHub repositories via bounded REST retrieval and generates grounded architecture insights, important files, quick-start commands, and multi-step change/investigation plans. |
+| **Resume Review** | `/ai/review-resume` | Parses text-based PDFs via `pypdf` (`<= 5 MB`, `<= 25` pages, `<= 30,000` extracted characters), classifies document relevance inside the structured AI call (rejecting non-resumes with HTTP `400`), and returns ATS score (`0–100`), strengths, improvements, and keywords. |
+| **Repo Copilot** | `/ai/repository-copilot` | Inspects public GitHub repositories via bounded REST retrieval and generates grounded architecture insights, important files, quick-start commands, and multi-step change/investigation plans. |
+| **Shell Assistant** | `/ai/neoshell` | Generates copy-only Linux, macOS, and Windows PowerShell commands with clear explanations, deterministic safety checks ([shell_safety.py](server/shell_safety.py)), structured critical-risk refusals, and high-risk copy confirmation gates (never executes commands). |
 
 ---
 
@@ -50,19 +51,19 @@ FastAPI Backend (Python 3.11.18, Uvicorn)
 ## Key Engineering Highlights
 
 ### 1. GitHub Source-Grounded Repository Analysis ([github_service.py](server/github_service.py))
-Instead of relying on RAG, vector databases, or autonomous multi-agent loops, Repository Copilot performs **deterministic, bounded GitHub REST retrieval**:
+Instead of relying on RAG, vector databases, or autonomous multi-agent loops, Repo Copilot performs **deterministic, bounded GitHub REST retrieval**:
 - **SSRF & Redirect Safety:** Strict `https://github.com/owner/repo` input validation; `GitHubApiClient.safe_get` disables implicit redirects (`allow_redirects=False`) and explicitly validates up to `2` same-host `https://api.github.com:443` redirect hops (handling moved repositories such as `facebook/react` → `react/react`) while rejecting unsafe schemes, non-443 ports, userinfo, and redirect loops.
 - **Strict Resource Budgets:** Maximum `7` GitHub API requests per analysis, `20.0s` total retrieval deadline, `8s` read / `5s` connect timeouts, `<= 10,000` tree entries, `<= 50 KB` per file, balanced multi-directory tree preview (`30` paths), deterministic manifest + goal-keyword/synonym + entrypoint selection (up to `3` files), and a `20,000`-character prompt ceiling.
 - **Data Hygiene & Grounding:** Excludes dependency trees, binaries, lockfiles, and `.env` / key files; redacts recognizable API keys/tokens in memory; strips hallucinated file paths absent from retrieved context; and appends deterministic disclosures whenever trees are truncated or source code is unavailable.
 
 ### 2. Structured AI Responses & Bounded Regeneration ([main.py](server/main.py))
-- All four endpoints call **OpenAI GPT-OSS 20B via Groq** (`openai/gpt-oss-20b`) with `response_format={"type": "json_schema", "strict": True}`, `temperature=0.1`, `reasoning_effort="low"`, and `max_completion_tokens=2048` (configurable).
+- All five endpoints call **OpenAI GPT-OSS 20B via Groq** (`openai/gpt-oss-20b`) with `response_format={"type": "json_schema", "strict": True}`, `temperature=0.1`, `reasoning_effort="low"`, and `max_completion_tokens=2048` (configurable).
 - A shared `_invoke_structured_ai` orchestrator validates JSON syntax, numeric finiteness (`NaN`/`Inf` rejection), and strict schema field types, permitting **at most one controlled regeneration retry** within the remaining `GROQ_TIMEOUT_SECONDS` (`30.0s`) deadline on `json_validate_failed`, empty content, truncated JSON, or schema mismatches.
 - Non-schema failures (`RateLimitError` → HTTP `429`, timeouts/upstream faults → HTTP `500`, auth/input errors → `401`/`400`/`413`) are never blindly retried, and raw provider exceptions are never returned to clients.
 
 ### 3. Firebase Authentication & Frontend Session Isolation
 - Protected backend routes verify Firebase ID tokens via `firebase_admin.auth.verify_id_token`; `/api/dashboard-analytics/{uid}` additionally enforces `token_uid == uid` (`403 Forbidden` on mismatch).
-- React pages ([Dashboard.jsx](client/src/pages/Dashboard.jsx), [DebugAssistant.jsx](client/src/pages/DebugAssistant.jsx), [CodeExplain.jsx](client/src/pages/CodeExplain.jsx), [ReviewResume.jsx](client/src/pages/ReviewResume.jsx), [RepositoryCopilot.jsx](client/src/pages/RepositoryCopilot.jsx)) isolate concurrent or stale responses via `AbortController`, synchronous `useRef` submission locks, live `auth.currentUser` UID checks, and auth-session generation counters.
+- React pages ([Dashboard.jsx](client/src/pages/Dashboard.jsx), [DebugAssistant.jsx](client/src/pages/DebugAssistant.jsx), [CodeExplain.jsx](client/src/pages/CodeExplain.jsx), [ReviewResume.jsx](client/src/pages/ReviewResume.jsx), [RepositoryCopilot.jsx](client/src/pages/RepositoryCopilot.jsx), [NeoShell.jsx](client/src/pages/NeoShell.jsx)) isolate concurrent or stale responses via `AbortController`, synchronous `useRef` submission locks, live `auth.currentUser` UID checks, and auth-session generation counters.
 
 ### 4. PostgreSQL Pooling & Dynamic Dashboard Analytics
 - Uses `psycopg2.pool.ThreadedConnectionPool` (`minconn=2`, `maxconn=10`) with TCP keepalives, configurable `connect_timeout`, and pre-query `SELECT 1;` liveness checks (cleaning up read-check transactions and discarding stale idle connections up to `3` attempts before raising HTTP `503`).
@@ -123,6 +124,7 @@ For complete production rollout, backup/migration order, environment tuning defa
 
 ## Known Limitations
 - **Per-Worker Rate Limit & Concurrency State:** `BoundedSemaphore` (`8`) and the per-UID sliding rate limiter (`30/60s`) operate in-memory per Python worker process rather than across distributed instances.
-- **GitHub API Coverage & Quotas:** Repository Copilot samples up to `3` files and `30` directory preview entries per request (`60 req/hr` unauthenticated vs `5,000 req/hr` with optional `GITHUB_TOKEN`); large monorepos may trigger deterministic truncation disclosures.
+- **GitHub API Coverage & Quotas:** Repo Copilot samples up to `3` files and `30` directory preview entries per request (`60 req/hr` unauthenticated vs `5,000 req/hr` with optional `GITHUB_TOKEN`); large monorepos may trigger deterministic truncation disclosures.
+- **Shell Assistant Heuristic Safety & Compatibility Limits:** Deterministic safety checks in [shell_safety.py](server/shell_safety.py) use static regex and structural pattern matching across primary and alternative commands, cannot guarantee detection of obfuscated payloads, aliases, or subtle semantic edge cases, and cannot inspect live OS/shell versions (such as GNU vs. BSD utility flags or PowerShell `5.1` vs. `7+`). Shell Assistant never executes commands, enforces structured refusals on critical patterns, gates copy on explicit confirmation for high-risk commands, and logs only OS/shell/risk metadata without raw prompts, commands, or context.
 - **Groq Tier Token Ceiling:** Under Groq free-tier token-per-minute limits (`8,000` TPM on `openai/gpt-oss-20b`), very dense resumes or rapid bursts can hit upstream `429` rate limits cleanly surfaced to the user.
 - **Synchronous Upstream Worker Execution:** Aborting a `fetch` cancels frontend waiting immediately, while synchronous Python worker calls complete or time out up to server bounds (`30s` Groq, `20s` GitHub).

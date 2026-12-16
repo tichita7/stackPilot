@@ -130,6 +130,20 @@ describe("App routing and ProtectedRoute", () => {
     protectedMount.unmount();
 
     observerCallbacks = [];
+    const neoShellMount = renderApp("/ai/neoshell");
+    await act(async () => {
+      auth.currentUser = authUser;
+      observerCallbacks.forEach((cb) => cb(authUser));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("router-location")).toHaveTextContent(
+        "/ai/neoshell",
+      );
+    });
+    expect(document.title).toBe("StackPilot - Shell Assistant");
+    neoShellMount.unmount();
+
+    observerCallbacks = [];
     const fallbackMount = renderApp("/nonexistent-route");
     await act(async () => {
       auth.currentUser = null;

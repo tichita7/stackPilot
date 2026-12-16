@@ -1,8 +1,8 @@
-import { FolderSearch, Bug, Code2, FileSearch } from "lucide-react";
+import { FolderSearch, Bug, Code2, FileSearch, Terminal } from "lucide-react";
 
 export const AiToolsData = [
   {
-    title: "Repo CoPilot",
+    title: "Repo Copilot",
     description:
       "Ask questions about your codebase and get contextual answers powered by repository-aware AI.",
     Icon: FolderSearch,
@@ -26,11 +26,19 @@ export const AiToolsData = [
     path: "/ai/code-explain",
   },
   {
-    title: "Review Resume",
+    title: "Resume Review",
     description:
       "Upload your resume and receive actionable ATS and content improvement suggestions.",
     Icon: FileSearch,
     bg: { from: "#eab308", to: "#eacc37" },
     path: "/ai/review-resume",
+  },
+  {
+    title: "Shell Assistant",
+    description:
+      "Generate OS-specific shell commands from natural language with explanations and safety checks.",
+    Icon: Terminal,
+    bg: { from: "#10b981", to: "#059669" },
+    path: "/ai/neoshell",
   },
 ];

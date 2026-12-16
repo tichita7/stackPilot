@@ -62,7 +62,7 @@ const ReviewResume = () => {
 
   useEffect(() => {
     let isActiveSubscription = true;
-    document.title = "StackPilot - Review Resume";
+    document.title = "StackPilot - Resume Review";
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       if (!isActiveSubscription || !isMountedRef.current) return;
       const nextUid = getAuthUid(nextUser);
@@ -355,19 +355,23 @@ const ReviewResume = () => {
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          height: 64,
+          flexWrap: "wrap",
+          gap: 12,
+          minHeight: 64,
+          padding: "10px 0",
           borderBottom: `1px solid ${BORDER}`,
           marginBottom: 48,
         }}
       >
         <NavLogo />
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           {[
             { n: "Dashboard", p: "/ai" },
-            { n: "Repo CoPilot", p: "/ai/repository-copilot" },
+            { n: "Repo Copilot", p: "/ai/repository-copilot" },
             { n: "Debug Assistant", p: "/ai/debug-assistant" },
-            { n: "Code Explainer", p: "/ai/code-explain" },
+            { n: "Code Explain", p: "/ai/code-explain" },
+            { n: "Shell Assistant", p: "/ai/neoshell" },
           ].map((t) => (
             <button
               key={t.n}
@@ -423,7 +427,7 @@ const ReviewResume = () => {
               color: "#ffffff",
             }}
           >
-            Resume <span style={{ color: GOLD_ACCENT }}>Reviewer</span>
+            Resume <span style={{ color: GOLD_ACCENT }}>Review</span>
           </h1>
           <p style={{ color: INK, fontSize: 16, margin: 0 }}>
             ATS optimization and career-ready critique.
