@@ -82,6 +82,22 @@ const isValidAnalyticsPayload = (data) => {
   );
 };
 
+const TOOL_DISPLAY_LABELS = {
+  "repository-copilot": "Repo Copilot",
+  "debug-assistant": "Debug Assistant",
+  "code-explain": "Code Explain",
+  "review-resume": "Resume Review",
+  neoshell: "Shell Assistant",
+};
+
+const formatToolDisplayName = (rawTool) => {
+  if (typeof rawTool !== "string") return "";
+  const trimmed = rawTool.trim();
+  const mapped = TOOL_DISPLAY_LABELS[trimmed.toLowerCase()];
+  if (mapped) return mapped;
+  return trimmed.replace(/-/g, " ");
+};
+
 const formatTelemetryTime = (createdAt) => {
   if (!createdAt) return "";
   const parsed = new Date(createdAt);
@@ -433,11 +449,11 @@ const Dashboard = () => {
 
         <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           {[
-            { n: "Repository CoPilot", p: "/ai/repository-copilot" },
+            { n: "Repo Copilot", p: "/ai/repository-copilot" },
             { n: "Debug Assistant", p: "/ai/debug-assistant" },
             { n: "Code Explain", p: "/ai/code-explain" },
-            { n: "Review Resume", p: "/ai/review-resume" },
-            { n: "NeoShell", p: "/ai/neoshell" },
+            { n: "Resume Review", p: "/ai/review-resume" },
+            { n: "Shell Assistant", p: "/ai/neoshell" },
           ].map((t) => (
             <button
               key={t.n}
@@ -774,7 +790,9 @@ const Dashboard = () => {
                     borderRadius: "50%",
                   }}
                 />
-                {data.metrics.favorite_assistant.split(" (")[0]}
+                {formatToolDisplayName(
+                  data.metrics.favorite_assistant.split(" (")[0],
+                )}
               </div>
               <div style={{ ...F, fontSize: 12, color: INK, marginTop: 4 }}>
                 Responsible for dominant query volume.
@@ -883,7 +901,7 @@ const Dashboard = () => {
                             textTransform: "uppercase",
                           }}
                         >
-                          {log.tool.replace("-", " ")}
+                          {formatToolDisplayName(log.tool)}
                         </span>
                         <span style={{ ...F, fontSize: 9, color: INK2 }}>
                           {formatTelemetryTime(log.created_at)}

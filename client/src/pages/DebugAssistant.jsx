@@ -342,10 +342,10 @@ const DebugAssistant = () => {
         <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           {[
             { n: "Dashboard", p: "/ai" },
-            { n: "Repo CoPilot", p: "/ai/repository-copilot" },
+            { n: "Repo Copilot", p: "/ai/repository-copilot" },
             { n: "Code Explain", p: "/ai/code-explain" },
-            { n: "Review Resume", p: "/ai/review-resume" },
-            { n: "NeoShell", p: "/ai/neoshell" },
+            { n: "Resume Review", p: "/ai/review-resume" },
+            { n: "Shell Assistant", p: "/ai/neoshell" },
           ].map((t) => (
             <button
               key={t.n}

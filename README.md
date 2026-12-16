@@ -19,9 +19,9 @@ Generic chat interfaces produce brittle, unvalidated prose that breaks UI parser
 | :--- | :--- | :--- |
 | **Debug Assistant** | `/ai/debug-assistant` | Diagnoses error traces and source snippets; returns confidence (`0–100`), root cause, technical explanation steps, optional corrected code string, and prevention tips. |
 | **Code Explain** | `/ai/code-explain` | Evaluates syntax/completeness before explaining logic; returns summary, step-by-step breakdown, time/space complexity, and improvement suggestions without fabricated execution claims. |
-| **Resume Reviewer** | `/ai/review-resume` | Parses text-based PDFs via `pypdf` (`<= 5 MB`, `<= 25` pages, `<= 30,000` extracted characters), classifies document relevance inside the structured AI call (rejecting non-resumes with HTTP `400`), and returns ATS score (`0–100`), strengths, improvements, and keywords. |
-| **Repository Copilot** | `/ai/repository-copilot` | Inspects public GitHub repositories via bounded REST retrieval and generates grounded architecture insights, important files, quick-start commands, and multi-step change/investigation plans. |
-| **NeoShell — AI Shell Assistant** | `/ai/neoshell` | Generates copy-only Linux, macOS, and Windows PowerShell commands with step-by-step explanations, deterministic heuristic safety checks, structured critical-risk refusals, and high-risk copy confirmation gates (never executes commands). |
+| **Resume Review** | `/ai/review-resume` | Parses text-based PDFs via `pypdf` (`<= 5 MB`, `<= 25` pages, `<= 30,000` extracted characters), classifies document relevance inside the structured AI call (rejecting non-resumes with HTTP `400`), and returns ATS score (`0–100`), strengths, improvements, and keywords. |
+| **Repo Copilot** | `/ai/repository-copilot` | Inspects public GitHub repositories via bounded REST retrieval and generates grounded architecture insights, important files, quick-start commands, and multi-step change/investigation plans. |
+| **Shell Assistant** | `/ai/neoshell` | Generates copy-only Linux, macOS, and Windows PowerShell commands with clear explanations, deterministic safety checks ([shell_safety.py](server/shell_safety.py)), structured critical-risk refusals, and high-risk copy confirmation gates (never executes commands). |
 
 ---
 
@@ -51,7 +51,7 @@ FastAPI Backend (Python 3.11.18, Uvicorn)
 ## Key Engineering Highlights
 
 ### 1. GitHub Source-Grounded Repository Analysis ([github_service.py](server/github_service.py))
-Instead of relying on RAG, vector databases, or autonomous multi-agent loops, Repository Copilot performs **deterministic, bounded GitHub REST retrieval**:
+Instead of relying on RAG, vector databases, or autonomous multi-agent loops, Repo Copilot performs **deterministic, bounded GitHub REST retrieval**:
 - **SSRF & Redirect Safety:** Strict `https://github.com/owner/repo` input validation; `GitHubApiClient.safe_get` disables implicit redirects (`allow_redirects=False`) and explicitly validates up to `2` same-host `https://api.github.com:443` redirect hops (handling moved repositories such as `facebook/react` → `react/react`) while rejecting unsafe schemes, non-443 ports, userinfo, and redirect loops.
 - **Strict Resource Budgets:** Maximum `7` GitHub API requests per analysis, `20.0s` total retrieval deadline, `8s` read / `5s` connect timeouts, `<= 10,000` tree entries, `<= 50 KB` per file, balanced multi-directory tree preview (`30` paths), deterministic manifest + goal-keyword/synonym + entrypoint selection (up to `3` files), and a `20,000`-character prompt ceiling.
 - **Data Hygiene & Grounding:** Excludes dependency trees, binaries, lockfiles, and `.env` / key files; redacts recognizable API keys/tokens in memory; strips hallucinated file paths absent from retrieved context; and appends deterministic disclosures whenever trees are truncated or source code is unavailable.
@@ -124,6 +124,7 @@ For complete production rollout, backup/migration order, environment tuning defa
 
 ## Known Limitations
 - **Per-Worker Rate Limit & Concurrency State:** `BoundedSemaphore` (`8`) and the per-UID sliding rate limiter (`30/60s`) operate in-memory per Python worker process rather than across distributed instances.
-- **GitHub API Coverage & Quotas:** Repository Copilot samples up to `3` files and `30` directory preview entries per request (`60 req/hr` unauthenticated vs `5,000 req/hr` with optional `GITHUB_TOKEN`); large monorepos may trigger deterministic truncation disclosures.
+- **GitHub API Coverage & Quotas:** Repo Copilot samples up to `3` files and `30` directory preview entries per request (`60 req/hr` unauthenticated vs `5,000 req/hr` with optional `GITHUB_TOKEN`); large monorepos may trigger deterministic truncation disclosures.
+- **Shell Assistant Heuristic Safety & Compatibility Limits:** Deterministic safety checks in [shell_safety.py](server/shell_safety.py) use static regex and structural pattern matching across primary and alternative commands, cannot guarantee detection of obfuscated payloads, aliases, or subtle semantic edge cases, and cannot inspect live OS/shell versions (such as GNU vs. BSD utility flags or PowerShell `5.1` vs. `7+`). Shell Assistant never executes commands, enforces structured refusals on critical patterns, gates copy on explicit confirmation for high-risk commands, and logs only OS/shell/risk metadata without raw prompts, commands, or context.
 - **Groq Tier Token Ceiling:** Under Groq free-tier token-per-minute limits (`8,000` TPM on `openai/gpt-oss-20b`), very dense resumes or rapid bursts can hit upstream `429` rate limits cleanly surfaced to the user.
 - **Synchronous Upstream Worker Execution:** Aborting a `fetch` cancels frontend waiting immediately, while synchronous Python worker calls complete or time out up to server bounds (`30s` Groq, `20s` GitHub).

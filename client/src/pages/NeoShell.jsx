@@ -150,7 +150,7 @@ const NeoShell = () => {
 
   useEffect(() => {
     let isActiveSubscription = true;
-    document.title = "StackPilot - NeoShell";
+    document.title = "StackPilot - Shell Assistant";
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       if (!isActiveSubscription || !isMountedRef.current) return;
       const nextUid = getAuthUid(nextUser);
@@ -195,7 +195,7 @@ const NeoShell = () => {
     };
   }, []);
 
-  const F = { fontFamily: "'DM Mono', monospace" };
+  const F = { fontFamily: "'DM Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" };
   const BG = "#252523";
   const PANEL_BG = "#1c1c1a";
   const INK = "#efefdc";
@@ -351,7 +351,7 @@ const NeoShell = () => {
         }
         if (response.status === 500) {
           throw new SafeToolError(
-            "NeoShell command service temporarily unavailable.",
+            "Shell Assistant service temporarily unavailable.",
           );
         }
         throw new SafeToolError("Backend connection failed.");
@@ -431,8 +431,8 @@ const NeoShell = () => {
 
   const TABS = [
     { id: "explanation", label: "Explanation & Breakdown" },
-    { id: "safety", label: "Safety Checks" },
-    { id: "alternatives", label: "Safer Alternatives" },
+    { id: "safety", label: "Command Safety" },
+    { id: "alternatives", label: "Alternative Commands" },
   ];
 
   const riskBadge = result
@@ -478,10 +478,10 @@ const NeoShell = () => {
         >
           {[
             { n: "Dashboard", p: "/ai" },
-            { n: "Repo CoPilot", p: "/ai/repository-copilot" },
+            { n: "Repo Copilot", p: "/ai/repository-copilot" },
             { n: "Debug Assistant", p: "/ai/debug-assistant" },
             { n: "Code Explain", p: "/ai/code-explain" },
-            { n: "Review Resume", p: "/ai/review-resume" },
+            { n: "Resume Review", p: "/ai/review-resume" },
           ].map((t) => (
             <button
               key={t.n}
@@ -538,8 +538,7 @@ const NeoShell = () => {
               color: "#ffffff",
             }}
           >
-            NeoShell{" "}
-            <span style={{ color: SHELL_ACCENT }}>— AI Shell Assistant</span>
+            Shell <span style={{ color: SHELL_ACCENT }}>Assistant</span>
           </h1>
           <p
             style={{
@@ -552,8 +551,8 @@ const NeoShell = () => {
             }}
           >
             Generate Linux, macOS, and Windows PowerShell commands from natural
-            language with step-by-step explanations and deterministic safety
-            checks. Commands are copy-only and never executed automatically.
+            language with clear explanations and command safety checks.
+            Commands are copy-only and never executed automatically.
           </p>
         </div>
 
@@ -576,58 +575,86 @@ const NeoShell = () => {
               style={{
                 display: "flex",
                 flexWrap: "wrap",
-                gap: 12,
+                gap: 16,
                 justifyContent: "flex-end",
               }}
             >
-              <select
-                aria-label="Target operating system"
-                value={targetOs}
-                onChange={(e) => handleOsChange(e.target.value)}
-                style={{
-                  minWidth: 200,
-                  background: "#111",
-                  border: `1px solid ${BORDER}`,
-                  borderRadius: 6,
-                  padding: "10px 16px",
-                  color: "#fff",
-                  ...F,
-                  fontSize: 12,
-                  outline: "none",
-                  cursor: "pointer",
-                }}
-              >
-                <option value="linux">Linux</option>
-                <option value="macos">macOS</option>
-                <option value="windows">Windows (PowerShell)</option>
-              </select>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label
+                  htmlFor="shell-assistant-os"
+                  style={{
+                    ...F,
+                    fontSize: 11,
+                    color: INK2,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.05em",
+                  }}
+                >
+                  Operating System
+                </label>
+                <select
+                  id="shell-assistant-os"
+                  value={targetOs}
+                  onChange={(e) => handleOsChange(e.target.value)}
+                  style={{
+                    minWidth: 200,
+                    background: "#111",
+                    border: `1px solid ${BORDER}`,
+                    borderRadius: 6,
+                    padding: "10px 16px",
+                    color: "#fff",
+                    ...F,
+                    fontSize: 12,
+                    outline: "none",
+                    cursor: "pointer",
+                  }}
+                >
+                  <option value="linux">Linux</option>
+                  <option value="macos">macOS</option>
+                  <option value="windows">Windows (PowerShell)</option>
+                </select>
+              </div>
 
-              <select
-                aria-label="Target shell"
-                value={shell}
-                onChange={(e) => setShell(e.target.value)}
-                style={{
-                  minWidth: 200,
-                  background: "#111",
-                  border: `1px solid ${BORDER}`,
-                  borderRadius: 6,
-                  padding: "10px 16px",
-                  color: "#fff",
-                  ...F,
-                  fontSize: 12,
-                  outline: "none",
-                  cursor: "pointer",
-                }}
-              >
-                <option value="auto">
-                  Auto ({DEFAULT_SHELL_BY_OS[targetOs]})
-                </option>
-                {ALLOWED_SHELLS_BY_OS[targetOs].map((shOption) => (
-                  <option key={shOption} value={shOption}>
-                    {shOption}
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label
+                  htmlFor="shell-assistant-shell"
+                  style={{
+                    ...F,
+                    fontSize: 11,
+                    color: INK2,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.05em",
+                  }}
+                >
+                  Shell
+                </label>
+                <select
+                  id="shell-assistant-shell"
+                  value={shell}
+                  onChange={(e) => setShell(e.target.value)}
+                  style={{
+                    minWidth: 200,
+                    background: "#111",
+                    border: `1px solid ${BORDER}`,
+                    borderRadius: 6,
+                    padding: "10px 16px",
+                    color: "#fff",
+                    ...F,
+                    fontSize: 12,
+                    outline: "none",
+                    cursor: "pointer",
+                  }}
+                >
+                  <option value="auto">
+                    Auto ({DEFAULT_SHELL_BY_OS[targetOs]})
                   </option>
-                ))}
-              </select>
+                  {ALLOWED_SHELLS_BY_OS[targetOs].map((shOption) => (
+                    <option key={shOption} value={shOption}>
+                      {shOption}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <textarea
@@ -717,7 +744,7 @@ const NeoShell = () => {
           )}
         </div>
 
-        {/* Heuristic Safety Disclaimer */}
+        {/* Safety Notice */}
         <div
           style={{
             ...F,
@@ -731,10 +758,8 @@ const NeoShell = () => {
             lineHeight: 1.6,
           }}
         >
-          Safety Notice: Heuristic checks cannot guarantee command safety,
-          detect obfuscated payloads, or guarantee exact OS/shell version
-          compatibility. Review every command before running it — NeoShell never
-          executes commands.
+          AI-generated commands may contain errors. Always review commands before
+          running them. Shell Assistant never executes commands.
         </div>
 
         {/* Output Results */}
@@ -1050,11 +1075,11 @@ const NeoShell = () => {
                   <h3
                     style={{ fontSize: 20, fontWeight: 700, marginBottom: 16 }}
                   >
-                    Deterministic Safety Checks
+                    Command Safety
                   </h3>
                   {result.safety_warnings.length === 0 ? (
                     <p style={{ color: INK2, fontSize: 14, ...F }}>
-                      No heuristic safety warnings triggered for this command.
+                      No obvious risks detected.
                     </p>
                   ) : (
                     <div
@@ -1091,7 +1116,7 @@ const NeoShell = () => {
                   <h3
                     style={{ fontSize: 20, fontWeight: 700, marginBottom: 16 }}
                   >
-                    Safer Alternatives
+                    Alternative Commands
                   </h3>
                   {result.alternatives.length === 0 ? (
                     <p style={{ color: INK2, fontSize: 14, ...F }}>

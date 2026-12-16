@@ -140,7 +140,7 @@ describe("App routing and ProtectedRoute", () => {
         "/ai/neoshell",
       );
     });
-    expect(document.title).toBe("StackPilot - NeoShell");
+    expect(document.title).toBe("StackPilot - Shell Assistant");
     neoShellMount.unmount();
 
     observerCallbacks = [];

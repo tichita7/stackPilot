@@ -309,8 +309,8 @@ describe("ReviewResume", () => {
   it("renders initial UI, document title, disabled submit button, and omits user menu when signed out", () => {
     renderReviewResume();
 
-    expect(document.title).toBe("StackPilot - Review Resume");
-    expect(screen.getByRole("heading", { level: 1, name: /resume reviewer/i })).toBeInTheDocument();
+    expect(document.title).toBe("StackPilot - Resume Review");
+    expect(screen.getByRole("heading", { level: 1, name: /resume review/i })).toBeInTheDocument();
     expect(screen.getByText("Click to upload PDF Resume")).toBeInTheDocument();
     expect(screen.getByLabelText("Resume PDF")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: IDLE_SUBMIT_LABEL })).toBeDisabled();
@@ -333,10 +333,10 @@ describe("ReviewResume", () => {
 
   it.each([
     { buttonName: "Dashboard", expectedPath: "/ai", expectedText: "Dashboard Destination" },
-    { buttonName: "Repo CoPilot", expectedPath: "/ai/repository-copilot", expectedText: "Repo CoPilot Destination" },
+    { buttonName: "Repo Copilot", expectedPath: "/ai/repository-copilot", expectedText: "Repo CoPilot Destination" },
     { buttonName: "Debug Assistant", expectedPath: "/ai/debug-assistant", expectedText: "Debug Assistant Destination" },
-    { buttonName: "Code Explainer", expectedPath: "/ai/code-explain", expectedText: "Code Explainer Destination" },
-    { buttonName: "NeoShell", expectedPath: "/ai/neoshell", expectedText: "NeoShell Destination" },
+    { buttonName: "Code Explain", expectedPath: "/ai/code-explain", expectedText: "Code Explainer Destination" },
+    { buttonName: "Shell Assistant", expectedPath: "/ai/neoshell", expectedText: "NeoShell Destination" },
   ])("navigates to $expectedPath when clicking $buttonName", async ({ buttonName, expectedPath, expectedText }) => {
     const user = userEvent.setup();
     renderReviewResume();

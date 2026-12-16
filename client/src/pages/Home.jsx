@@ -169,36 +169,36 @@ const Home = () => {
   const TOOLS_DISPLAY = [
     {
       num: "01",
-      tool: "repository-copilot",
+      tool: "Repo Copilot",
       desc: "understand any codebase",
       color: "#6d7bf1",
       path: "/ai/repository-copilot",
     },
     {
       num: "02",
-      tool: "debug-assistant",
+      tool: "Debug Assistant",
       desc: "root cause analysis",
       color: "#ff5f57",
       path: "/ai/debug-assistant",
     },
     {
       num: "03",
-      tool: "code-explain",
+      tool: "Code Explain",
       desc: "line-by-line breakdown",
       color: "#d86ce6",
       path: "/ai/code-explain",
     },
     {
       num: "04",
-      tool: "review-resume",
+      tool: "Resume Review",
       desc: "ATS score & feedback",
       color: "#eab308",
       path: "/ai/review-resume",
     },
     {
       num: "05",
-      tool: "neoshell",
-      desc: "safe shell command assistant",
+      tool: "Shell Assistant",
+      desc: "shell command generator",
       color: "#4ade80",
       path: "/ai/neoshell",
     },
@@ -1143,7 +1143,7 @@ const Home = () => {
             },
             {
               q: "Which tools are available right now?",
-              a: "Repository Copilot, Debug Assistant, Code Explain, Resume Reviewer, and NeoShell — AI Shell Assistant.",
+              a: "Repo Copilot, Debug Assistant, Code Explain, Resume Review, and Shell Assistant.",
             },
           ].map(({ q, a }) => (
             <FAQItem

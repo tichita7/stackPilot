@@ -284,9 +284,14 @@ describe("Dashboard", () => {
       ],
       telemetry_stream: [
         {
+          tool: "neoshell",
+          input_summary: "OS: linux | Shell: bash | Risk: low",
+          created_at: "2026-12-03T10:00:00Z",
+        },
+        {
           tool: "review-resume",
           input_summary: "",
-          created_at: "2026-12-03T10:00:00Z",
+          created_at: "2026-12-03T10:01:00Z",
         },
       ],
       metrics: {
@@ -310,9 +315,9 @@ describe("Dashboard", () => {
     });
 
     expect(screen.getByText("0%")).toBeInTheDocument();
-    expect(screen.getByText("Review-Resume")).toBeInTheDocument();
+    expect(screen.getAllByText("Resume Review").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("Shell Assistant").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("+0%")).toBeInTheDocument();
-    expect(screen.getByText("review resume")).toBeInTheDocument();
     expect(
       screen.getByText("Operational payload execution sequence dispatched."),
     ).toBeInTheDocument();
@@ -526,7 +531,7 @@ describe("Dashboard", () => {
     await waitFor(() => {
       expect(screen.getByText("180ms")).toBeInTheDocument();
     });
-    expect(screen.getByText("Code-Explain")).toBeInTheDocument();
+    expect(screen.getAllByText("Code Explain").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("New activity")).toBeInTheDocument();
 
     // Even if User A's response resolves late after switch, it must NOT overwrite User B
@@ -600,11 +605,11 @@ describe("Dashboard", () => {
 
   it("navigates to all five AI tools and home cleanly", async () => {
     const routes = [
-      ["Repository CoPilot", "/ai/repository-copilot"],
+      ["Repo Copilot", "/ai/repository-copilot"],
       ["Debug Assistant", "/ai/debug-assistant"],
       ["Code Explain", "/ai/code-explain"],
-      ["Review Resume", "/ai/review-resume"],
-      ["NeoShell", "/ai/neoshell"],
+      ["Resume Review", "/ai/review-resume"],
+      ["Shell Assistant", "/ai/neoshell"],
     ];
 
     for (const [buttonLabel, expectedPath] of routes) {

@@ -210,16 +210,16 @@ describe("NeoShell", () => {
     const user = userEvent.setup();
     renderNeoShell(null);
 
-    expect(document.title).toBe("StackPilot - NeoShell");
+    expect(document.title).toBe("StackPilot - Shell Assistant");
     expect(
-      screen.getByRole("heading", { level: 1, name: /neoshell/i }),
+      screen.getByRole("heading", { level: 1, name: /shell assistant/i }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/heuristic checks cannot guarantee command safety/i),
+      screen.getByText(/AI-generated commands may contain errors/i),
     ).toBeInTheDocument();
 
-    const osSelect = screen.getByLabelText("Target operating system");
-    const shellSelect = screen.getByLabelText("Target shell");
+    const osSelect = screen.getByLabelText("Operating System");
+    const shellSelect = screen.getByLabelText("Shell");
     expect(osSelect).toHaveValue("linux");
     expect(shellSelect).toHaveValue("auto");
 
@@ -243,10 +243,10 @@ describe("NeoShell", () => {
 
   it.each([
     ["Dashboard", "/ai", "Dashboard Destination"],
-    ["Repo CoPilot", "/ai/repository-copilot", "Repo CoPilot Destination"],
+    ["Repo Copilot", "/ai/repository-copilot", "Repo CoPilot Destination"],
     ["Debug Assistant", "/ai/debug-assistant", "Debug Assistant Destination"],
     ["Code Explain", "/ai/code-explain", "Code Explain Destination"],
-    ["Review Resume", "/ai/review-resume", "Review Resume Destination"],
+    ["Resume Review", "/ai/review-resume", "Review Resume Destination"],
     ["StackPilot", "/", "Home Destination"],
   ])("navigates to %s -> %s", async (label, expectedPath, destText) => {
     const user = userEvent.setup();
@@ -299,11 +299,11 @@ describe("NeoShell", () => {
     );
 
     await user.selectOptions(
-      screen.getByLabelText("Target operating system"),
+      screen.getByLabelText("Operating System"),
       "windows",
     );
     await user.selectOptions(
-      screen.getByLabelText("Target shell"),
+      screen.getByLabelText("Shell"),
       "powershell",
     );
     await user.type(
@@ -369,7 +369,7 @@ describe("NeoShell", () => {
     expect(copyBtn).toBeDisabled();
 
     // Alternative copy button must also be disabled until acknowledged
-    await user.click(screen.getByRole("button", { name: "Safer Alternatives" }));
+    await user.click(screen.getByRole("button", { name: "Alternative Commands" }));
     expect(screen.getByRole("button", { name: "Copy" })).toBeDisabled();
 
     // Acknowledge risk -> Copy unlocks
@@ -582,7 +582,7 @@ describe("NeoShell", () => {
     enqueueJsonResponse({ detail: "server error" }, 500);
     await user.click(screen.getByRole("button", { name: "[ GENERATE COMMAND → ]" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "NeoShell command service temporarily unavailable.",
+      "Shell Assistant service temporarily unavailable.",
     );
 
     enqueueFetchHandler(async () => {
@@ -594,7 +594,7 @@ describe("NeoShell", () => {
     );
   });
 
-  it("renders Safety Checks and Explanation tabs, medium-risk badges, and handles clipboard errors", async () => {
+  it("renders Command Safety, Explanation, and Alternative Commands tabs, medium-risk badges, and handles clipboard errors", async () => {
     const user = userEvent.setup();
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) },
@@ -615,13 +615,13 @@ describe("NeoShell", () => {
     await user.click(screen.getByRole("button", { name: "[ GENERATE COMMAND → ]" }));
 
     expect(await screen.findByText("MEDIUM RISK")).toBeInTheDocument();
-    // Auto-selects Safety Checks tab when warnings exist
+    // Auto-selects Command Safety tab when warnings exist
     expect(screen.getByText("Modifies files in place.")).toBeInTheDocument();
 
-    // Switch to Explanation & Breakdown and Safer Alternatives (empty)
+    // Switch to Explanation & Breakdown and Alternative Commands (empty)
     await user.click(screen.getByRole("button", { name: "Explanation & Breakdown" }));
     expect(screen.getByText("Finds .log files modified more than 7 days ago.")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Safer Alternatives" }));
+    await user.click(screen.getByRole("button", { name: "Alternative Commands" }));
     expect(screen.getByText("No alternative commands available.")).toBeInTheDocument();
 
     // Clipboard denial shows safe error message
@@ -629,6 +629,19 @@ describe("NeoShell", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Unable to access clipboard. Please copy the command manually.",
     );
+  });
+
+  it("displays 'No obvious risks detected.' when safety warnings are empty", async () => {
+    const user = userEvent.setup();
+    renderNeoShell(createSyntheticUser());
+    enqueueJsonResponse(createValidNeoShellPayload({ safety_warnings: [] }));
+
+    await user.type(screen.getByLabelText("Command task description"), "find logs");
+    await user.click(screen.getByRole("button", { name: "[ GENERATE COMMAND → ]" }));
+
+    expect(await screen.findByText("LOW RISK")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Command Safety" }));
+    expect(screen.getByText("No obvious risks detected.")).toBeInTheDocument();
   });
 
   it("cancels active fetch cleanly on unmount", async () => {

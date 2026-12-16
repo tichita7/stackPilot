@@ -204,7 +204,7 @@ describe("Home", () => {
     third.unmount();
 
     const fourth = renderHome(null);
-    await user.click(screen.getByText("Debug Assistant"));
+    await user.click(screen.getAllByText("Debug Assistant")[0]);
     expect(screen.getByTestId("current-path")).toHaveTextContent("/sign-up");
     fourth.unmount();
   });
@@ -224,16 +224,16 @@ describe("Home", () => {
     first.unmount();
 
     const toolCases = [
-      ["Repo CoPilot", "/ai/repository-copilot"],
+      ["Repo Copilot", "/ai/repository-copilot"],
       ["Debug Assistant", "/ai/debug-assistant"],
       ["Code Explain", "/ai/code-explain"],
-      ["Review Resume", "/ai/review-resume"],
-      ["NeoShell — AI Shell Assistant", "/ai/neoshell"],
+      ["Resume Review", "/ai/review-resume"],
+      ["Shell Assistant", "/ai/neoshell"],
     ];
 
     for (const [title, expectedPath] of toolCases) {
       const mount = renderHome(authUser);
-      await uiUser.click(screen.getByText(title));
+      await uiUser.click(screen.getAllByText(title)[0]);
       expect(screen.getByTestId("current-path")).toHaveTextContent(expectedPath);
       mount.unmount();
     }

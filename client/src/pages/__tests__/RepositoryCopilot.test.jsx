@@ -322,8 +322,8 @@ describe("RepositoryCopilot", () => {
     const user = userEvent.setup();
     renderRepositoryCopilot();
 
-    expect(document.title).toBe("StackPilot - Repository Copilot");
-    expect(screen.getByRole("heading", { level: 1, name: /repository copilot/i })).toBeInTheDocument();
+    expect(document.title).toBe("StackPilot - Repo Copilot");
+    expect(screen.getByRole("heading", { level: 1, name: /repo copilot/i })).toBeInTheDocument();
 
     const urlInput = screen.getByRole("textbox", { name: "Repository URL" });
     const goalInput = screen.getByRole("textbox", { name: "Analysis goal" });
@@ -353,9 +353,9 @@ describe("RepositoryCopilot", () => {
   it.each([
     { buttonName: "Dashboard", expectedPath: "/ai", expectedText: "Dashboard Destination" },
     { buttonName: "Debug Assistant", expectedPath: "/ai/debug-assistant", expectedText: "Debug Assistant Destination" },
-    { buttonName: "Code Explainer", expectedPath: "/ai/code-explain", expectedText: "Code Explainer Destination" },
-    { buttonName: "Review Resume", expectedPath: "/ai/review-resume", expectedText: "Review Resume Destination" },
-    { buttonName: "NeoShell", expectedPath: "/ai/neoshell", expectedText: "NeoShell Destination" },
+    { buttonName: "Code Explain", expectedPath: "/ai/code-explain", expectedText: "Code Explainer Destination" },
+    { buttonName: "Resume Review", expectedPath: "/ai/review-resume", expectedText: "Review Resume Destination" },
+    { buttonName: "Shell Assistant", expectedPath: "/ai/neoshell", expectedText: "NeoShell Destination" },
   ])("navigates to $expectedPath when clicking $buttonName", async ({ buttonName, expectedPath, expectedText }) => {
     const user = userEvent.setup();
     renderRepositoryCopilot();
