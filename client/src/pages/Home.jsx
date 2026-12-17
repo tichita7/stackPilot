@@ -852,7 +852,7 @@ const Home = () => {
             display: "grid",
             gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
             gap: 1,
-            background: BORDER,
+            background: BG,
             border: `1px solid ${BORDER}`,
             borderRadius: 14,
             overflow: "hidden",
@@ -878,7 +878,7 @@ const Home = () => {
                   transform: isHovered ? "translateY(-6px)" : "translateY(0)",
                   boxShadow: isHovered
                     ? `0 12px 32px ${tool.bg.from}30`
-                    : "none",
+                    : `0 0 0 1px ${BORDER}`,
                   border: `1px solid ${isHovered ? `${tool.bg.from}40` : "transparent"}`,
                   transition: "all 0.3s cubic-bezier(0.4, 0, 0.2, 1)",
                 }}
